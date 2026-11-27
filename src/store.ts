@@ -23,6 +23,9 @@ type RuleRow = { source: string; paused: number; types: string }
 
 const minute = 60_000
 const ingressPerMinute = 10
+const multicaWritesPerMinute = 10
+const multicaWritePendingLockMs = 30_000
+const MULTICA_WRITE_PENDING = '__PENDING__'
 const deliveriesPerMinute = 3
 const pendingLifetime = 60 * minute
 const deliveryTimeout = 2 * minute
@@ -137,6 +140,21 @@ export class DeliveryQueue {
         PRIMARY KEY (destination, name)
       );
       CREATE UNIQUE INDEX IF NOT EXISTS active_side_chat ON side_chats(destination) WHERE active = 1;
+      CREATE TABLE IF NOT EXISTS multica_write_idempotency (
+        action TEXT NOT NULL,
+        key TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        response_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        PRIMARY KEY (action, key)
+      );
+      CREATE INDEX IF NOT EXISTS multica_write_idempotency_exp ON multica_write_idempotency(expires_at);
+      CREATE TABLE IF NOT EXISTS multica_write_rate (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS multica_write_rate_age ON multica_write_rate(created_at);
     `)
   }
 
@@ -502,6 +520,121 @@ export class DeliveryQueue {
     `,
       source,
     )
+  }
+
+  prepareMulticaWrite(input: {
+    action: string
+    key: string
+    payloadHash: string
+  }):
+    | { status: 'allowed' }
+    | { status: 'duplicate'; responseJson: string }
+    | { status: 'in_flight' }
+    | { status: 'conflict' }
+    | { status: 'rate_limited' } {
+    return this.storage.transactionSync(() => {
+      const now = Date.now()
+      this.sql.exec('DELETE FROM multica_write_idempotency WHERE expires_at <= ?', now)
+      this.sql.exec('DELETE FROM multica_write_rate WHERE created_at <= ?', now - minute)
+
+      const existing = this.sql
+        .exec<{ payload_hash: string; response_json: string }>(
+          'SELECT payload_hash, response_json FROM multica_write_idempotency WHERE action = ? AND key = ?',
+          input.action,
+          input.key,
+        )
+        .toArray()[0]
+      if (existing) {
+        if (existing.payload_hash !== input.payloadHash) {
+          return { status: 'conflict' as const }
+        }
+        if (existing.response_json === MULTICA_WRITE_PENDING) {
+          return { status: 'in_flight' as const }
+        }
+        return { status: 'duplicate' as const, responseJson: existing.response_json }
+      }
+
+      const { count } = this.sql
+        .exec<{ count: number }>(
+          'SELECT COUNT(*) AS count FROM multica_write_rate WHERE created_at > ?',
+          now - minute,
+        )
+        .one()
+      if (count >= multicaWritesPerMinute) {
+        return { status: 'rate_limited' as const }
+      }
+
+      this.sql.exec('INSERT INTO multica_write_rate(created_at) VALUES (?)', now)
+      this.sql.exec(
+        `INSERT INTO multica_write_idempotency(action, key, payload_hash, response_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        input.action,
+        input.key,
+        input.payloadHash,
+        MULTICA_WRITE_PENDING,
+        now,
+        now + multicaWritePendingLockMs,
+      )
+      return { status: 'allowed' as const }
+    })
+  }
+
+  commitMulticaWrite(input: {
+    action: string
+    key: string
+    payloadHash: string
+    responseJson: string
+    ttlMs: number
+  }): void {
+    const now = Date.now()
+    this.sql.exec(
+      `INSERT OR REPLACE INTO multica_write_idempotency(action, key, payload_hash, response_json, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      input.action,
+      input.key,
+      input.payloadHash,
+      input.responseJson,
+      now,
+      now + input.ttlMs,
+    )
+  }
+
+  abortMulticaWrite(input: { action: string; key: string; payloadHash: string }): void {
+    this.sql.exec(
+      `DELETE FROM multica_write_idempotency
+       WHERE action = ? AND key = ? AND payload_hash = ? AND response_json = ?`,
+      input.action,
+      input.key,
+      input.payloadHash,
+      MULTICA_WRITE_PENDING,
+    )
+  }
+
+  multicaMetrics(): {
+    recent1mCount: number
+    ingressLimitPerMinute: number
+    lastDeliveryAt: string | null
+  } {
+    const now = Date.now()
+    this.prune(now)
+    const { count } = this.sql
+      .exec<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM events WHERE source = ? AND createdAt > ?',
+        'multica',
+        now - minute,
+      )
+      .one()
+    const last = this.sql
+      .exec<{ lastAt: number | null }>(
+        "SELECT MAX(COALESCE(startedAt, createdAt)) AS lastAt FROM events WHERE source = ? AND state = 'sent'",
+        'multica',
+      )
+      .one()
+    return {
+      recent1mCount: count,
+      ingressLimitPerMinute: ingressPerMinute,
+      lastDeliveryAt: last.lastAt ? new Date(last.lastAt).toISOString() : null,
+    }
   }
 
   private prune(now: number): void {

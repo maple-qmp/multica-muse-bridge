@@ -636,4 +636,68 @@ export class Inbox extends DurableObject<MuseBindings> {
   setFilter(source: string, types: string[]) {
     return this.queue.setFilter(source, types)
   }
+
+  prepareMulticaWrite(input: { action: string; key: string; payloadHash: string }) {
+    return this.queue.prepareMulticaWrite(input)
+  }
+
+  commitMulticaWrite(input: {
+    action: string
+    key: string
+    payloadHash: string
+    responseJson: string
+    ttlMs: number
+  }) {
+    this.queue.commitMulticaWrite(input)
+  }
+
+  abortMulticaWrite(input: { action: string; key: string; payloadHash: string }) {
+    this.queue.abortMulticaWrite(input)
+  }
+
+  getMulticaBridgeHealth() {
+    const setup = this.getSetupStatus()
+    const active = this.queue.getActiveSideChat()
+    const breaker = this.queue.breakerStatus()
+    const metrics = this.queue.multicaMetrics()
+    const warnings: string[] = []
+
+    if (!setup.deviceConfigured) {
+      warnings.push('Muse Gadget device is not paired yet.')
+    }
+    if (!setup.credentialStorageReady) {
+      warnings.push('Credential storage is unavailable; check CREDENTIAL_ENCRYPTION_KEY.')
+    }
+    if (!active) {
+      warnings.push('No active Muse side chat is bound.')
+    }
+    const multicaSourceOpen =
+      breaker.state === 'closed' &&
+      (breaker.sourceAttempts.multica ?? 0) >= breaker.maxAttemptsPerSource
+
+    if (breaker.state === 'disabled') {
+      warnings.push('Circuit breaker (CIRCUIT_BREAKER) is disabled; enable it before production use.')
+    } else if (breaker.state === 'invalid') {
+      warnings.push('Circuit breaker (CIRCUIT_BREAKER) configuration is invalid.')
+    } else if (breaker.state === 'open') {
+      warnings.push('Circuit breaker is open; manual /admin/breaker/rearm is required.')
+    } else if (multicaSourceOpen) {
+      warnings.push('Multica source circuit breaker budget exhausted; manual /admin/breaker/rearm is required.')
+    }
+
+    return {
+      gadget_paired: setup.deviceConfigured && !this.ctx.storage.kv.get(`rejected:${this.pairing}`),
+      credential_storage_ready: setup.credentialStorageReady,
+      side_chat_bound: active !== null,
+      active_side_chat: active ? { name: active.name, session_id: active.sessionId } : null,
+      breaker_state: multicaSourceOpen ? ('open' as const) : breaker.state,
+      breaker_remaining: 'remaining' in breaker ? breaker.remaining : null,
+      breaker_generation: 'generation' in breaker ? breaker.generation : null,
+      recent_1m_count: metrics.recent1mCount,
+      ingress_limit_per_minute: metrics.ingressLimitPerMinute,
+      last_delivery_at: metrics.lastDeliveryAt,
+      ready: setup.ready && breaker.state !== 'open' && !multicaSourceOpen,
+      warnings,
+    }
+  }
 }
