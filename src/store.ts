@@ -24,6 +24,8 @@ type RuleRow = { source: string; paused: number; types: string }
 const minute = 60_000
 const ingressPerMinute = 10
 const multicaWritesPerMinute = 10
+const multicaWritePendingLockMs = 30_000
+const MULTICA_WRITE_PENDING = '__PENDING__'
 const deliveriesPerMinute = 3
 const pendingLifetime = 60 * minute
 const deliveryTimeout = 2 * minute
@@ -524,7 +526,12 @@ export class DeliveryQueue {
     action: string
     key: string
     payloadHash: string
-  }): { status: 'allowed' } | { status: 'duplicate'; responseJson: string } | { status: 'conflict' } | { status: 'rate_limited' } {
+  }):
+    | { status: 'allowed' }
+    | { status: 'duplicate'; responseJson: string }
+    | { status: 'in_flight' }
+    | { status: 'conflict' }
+    | { status: 'rate_limited' } {
     return this.storage.transactionSync(() => {
       const now = Date.now()
       this.sql.exec('DELETE FROM multica_write_idempotency WHERE expires_at <= ?', now)
@@ -538,10 +545,13 @@ export class DeliveryQueue {
         )
         .toArray()[0]
       if (existing) {
-        if (existing.payload_hash === input.payloadHash) {
-          return { status: 'duplicate' as const, responseJson: existing.response_json }
+        if (existing.payload_hash !== input.payloadHash) {
+          return { status: 'conflict' as const }
         }
-        return { status: 'conflict' as const }
+        if (existing.response_json === MULTICA_WRITE_PENDING) {
+          return { status: 'in_flight' as const }
+        }
+        return { status: 'duplicate' as const, responseJson: existing.response_json }
       }
 
       const { count } = this.sql
@@ -555,6 +565,16 @@ export class DeliveryQueue {
       }
 
       this.sql.exec('INSERT INTO multica_write_rate(created_at) VALUES (?)', now)
+      this.sql.exec(
+        `INSERT INTO multica_write_idempotency(action, key, payload_hash, response_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        input.action,
+        input.key,
+        input.payloadHash,
+        MULTICA_WRITE_PENDING,
+        now,
+        now + multicaWritePendingLockMs,
+      )
       return { status: 'allowed' as const }
     })
   }
@@ -576,6 +596,17 @@ export class DeliveryQueue {
       input.responseJson,
       now,
       now + input.ttlMs,
+    )
+  }
+
+  abortMulticaWrite(input: { action: string; key: string; payloadHash: string }): void {
+    this.sql.exec(
+      `DELETE FROM multica_write_idempotency
+       WHERE action = ? AND key = ? AND payload_hash = ? AND response_json = ?`,
+      input.action,
+      input.key,
+      input.payloadHash,
+      MULTICA_WRITE_PENDING,
     )
   }
 

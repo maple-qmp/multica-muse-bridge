@@ -289,7 +289,8 @@ app.route('/mcp', mcp)
 export default {
   fetch: app.fetch,
   async scheduled(_controller: ScheduledController, env: WorkerEnv['Bindings']) {
-    // Waking the inbox also resumes a held backlog after a configuration-only deployment.
+    // wrangler.jsonc intentionally omits triggers.crons (Bluesky/Discord polling is disabled
+    // in production to save Free Plan DO wakeups). Retained only for upstream baseline tests.
     await inbox(env).pollSources()
   },
 } satisfies ExportedHandler<WorkerEnv['Bindings']>

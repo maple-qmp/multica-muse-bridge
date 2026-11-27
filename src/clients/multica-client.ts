@@ -1,6 +1,7 @@
 import { sanitizeText, validateHttpsUrl } from '../guards/sanitize.ts'
 
 export const DEFAULT_MULTICA_API_BASE_URL = 'https://api.multica.ai'
+export const DEFAULT_MAX_HEARTBEAT_AGE_SEC = 90
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const ISSUE_KEY_RE = /^[A-Za-z][A-Za-z0-9]{1,15}-\d+$/
 
@@ -61,8 +62,13 @@ interface RawPullRequest {
   merged_at?: string | null
   closed_at?: string | null
   mergeable_state?: string | null
+  merge_state_status?: string | null
   pr_updated_at?: string
 }
+
+type RawPullRequestsResponse =
+  | RawPullRequest[]
+  | { pull_requests?: RawPullRequest[]; auto_complete?: unknown }
 
 interface RawComment {
   id: string
@@ -363,7 +369,10 @@ export class MulticaClient {
     const warnings: string[] = []
 
     const [prsResult, commentsResult] = await Promise.allSettled([
-      this.request<RawPullRequest[]>('GET', `/api/issues/${encodeURIComponent(resolvedId)}/pull-requests`),
+      this.request<RawPullRequestsResponse>(
+        'GET',
+        `/api/issues/${encodeURIComponent(resolvedId)}/pull-requests`,
+      ),
       params.include_recent_threads
         ? this.request<RawComment[]>(
             'GET',
@@ -373,47 +382,61 @@ export class MulticaClient {
     ])
 
     let pullRequests: Array<Record<string, unknown>> = []
-    if (prsResult.status === 'fulfilled' && Array.isArray(prsResult.value)) {
-      pullRequests = prsResult.value.slice(0, 10).map((pr) => ({
-        id: pr.id,
-        provider: pr.provider ?? 'github',
-        repo_owner: pr.repo_owner ?? null,
-        repo_name: pr.repo_name ?? null,
-        number: pr.number ?? null,
-        title: safeClean(pr.title, 200),
-        state: pr.state ?? 'unknown',
-        html_url: pr.html_url ?? null,
-        branch: pr.branch ? safeClean(pr.branch, 120) : null,
-        merged_at: pr.merged_at ?? null,
-        closed_at: pr.closed_at ?? null,
-        mergeable_state: pr.mergeable_state ?? null,
-      }))
-    } else if (prsResult.status === 'rejected') {
+    if (prsResult.status === 'fulfilled') {
+      const value = prsResult.value
+      const rawPrs = Array.isArray(value)
+        ? value
+        : value && typeof value === 'object' && Array.isArray(value.pull_requests)
+          ? value.pull_requests
+          : null
+      if (rawPrs) {
+        pullRequests = rawPrs.slice(0, 10).map((pr) => ({
+          id: pr.id,
+          provider: pr.provider ?? 'github',
+          repo_owner: pr.repo_owner ?? null,
+          repo_name: pr.repo_name ?? null,
+          number: pr.number ?? null,
+          title: safeClean(pr.title, 200),
+          state: pr.state ?? 'unknown',
+          html_url: pr.html_url ?? null,
+          branch: pr.branch ? safeClean(pr.branch, 120) : null,
+          merged_at: pr.merged_at ?? null,
+          closed_at: pr.closed_at ?? null,
+          mergeable_state: pr.mergeable_state ?? pr.merge_state_status ?? null,
+        }))
+      } else {
+        warnings.push('Unexpected pull-request response shape from Multica API.')
+      }
+    } else {
       warnings.push('Failed to load linked pull requests.')
     }
 
     let recentThreads: Array<Record<string, unknown>> = []
-    if (commentsResult.status === 'fulfilled' && Array.isArray(commentsResult.value)) {
-      const sorted = [...commentsResult.value].sort((a, b) => {
-        const ta = Date.parse(a.last_activity_at ?? a.created_at ?? '') || 0
-        const tb = Date.parse(b.last_activity_at ?? b.created_at ?? '') || 0
-        return tb - ta
-      })
-      recentThreads = sorted.slice(0, params.thread_limit).map((comment) => {
-        const cleaned = sanitizeText(comment.content ?? '', { multiline: true, maxLength: 500 })
-        return {
-          id: comment.id,
-          author_type: comment.author_type ?? null,
-          author_id: comment.author_id ?? null,
-          content: cleaned.text,
-          content_truncated: Boolean(comment.content_truncated) || cleaned.truncated,
-          reply_count: comment.reply_count ?? 0,
-          last_activity_at: comment.last_activity_at ?? comment.created_at ?? null,
-          resolved_at: comment.resolved_at ?? null,
-          created_at: comment.created_at ?? null,
-        }
-      })
-    } else if (commentsResult.status === 'rejected') {
+    if (commentsResult.status === 'fulfilled') {
+      if (Array.isArray(commentsResult.value)) {
+        const sorted = [...commentsResult.value].sort((a, b) => {
+          const ta = Date.parse(a.last_activity_at ?? a.created_at ?? '') || 0
+          const tb = Date.parse(b.last_activity_at ?? b.created_at ?? '') || 0
+          return tb - ta
+        })
+        recentThreads = sorted.slice(0, params.thread_limit).map((comment) => {
+          const cleaned = sanitizeText(comment.content ?? '', { multiline: true, maxLength: 500 })
+          return {
+            id: comment.id,
+            author_type: comment.author_type ?? null,
+            author_id: comment.author_id ?? null,
+            content: cleaned.text,
+            content_truncated: Boolean(comment.content_truncated) || cleaned.truncated,
+            reply_count: comment.reply_count ?? 0,
+            last_activity_at: comment.last_activity_at ?? comment.created_at ?? null,
+            resolved_at: comment.resolved_at ?? null,
+            created_at: comment.created_at ?? null,
+          }
+        })
+      } else {
+        warnings.push('Unexpected comments response shape from Multica API.')
+      }
+    } else {
       warnings.push('Failed to load recent comment threads.')
     }
 
@@ -444,7 +467,7 @@ export class MulticaClient {
   async listUnreadInbox(params: { limit: number; focus_actionable: boolean }) {
     const rawItems = await this.request<RawInboxItem[]>('GET', '/api/inbox')
     let unread = (Array.isArray(rawItems) ? rawItems : []).filter(
-      (item) => item.read === false && item.archived !== true,
+      (item) => item.read !== true && item.archived !== true,
     )
     if (params.focus_actionable) {
       const actionableStatuses = new Set(['in_review', 'blocked'])
@@ -537,8 +560,10 @@ export class MulticaClient {
     assignee_id?: string
     squad_id?: string
     issue_id?: string
+    max_heartbeat_age_sec?: number
   }) {
     const nowMs = Date.now()
+    const maxHeartbeatAgeSec = params.max_heartbeat_age_sec ?? DEFAULT_MAX_HEARTBEAT_AGE_SEC
     const warnings: string[] = []
 
     const [runtimesRaw, agentsRaw] = await Promise.all([
@@ -550,21 +575,31 @@ export class MulticaClient {
     const runtimeById = new Map(allRuntimes.map((rt) => [rt.id, rt]))
     const agentById = new Map(activeAgents.map((a) => [a.id, a]))
 
-    const localRuntimes = allRuntimes.filter(isLocalRuntime)
-    const runtimesView = (localRuntimes.length > 0 ? localRuntimes : allRuntimes).map((rt) => ({
-      id: rt.id,
-      name: safeClean(rt.name, 120),
-      provider: rt.provider ?? 'unknown',
-      runtime_mode: rt.runtime_mode ?? 'unknown',
-      device_info: rt.device_info ? safeClean(rt.device_info, 120) : null,
-      status: rt.status ?? 'offline',
-      last_seen_at: rt.last_seen_at ?? null,
-      heartbeat_age_sec: computeHeartbeatAgeSec(rt.last_seen_at, nowMs),
-    }))
+    const evaluateRuntime = (rt: RawRuntime) => {
+      const heartbeatAgeSec = computeHeartbeatAgeSec(rt.last_seen_at, nowMs)
+      const heartbeatStale = heartbeatAgeSec === null || heartbeatAgeSec > maxHeartbeatAgeSec
+      const healthy = rt.status === 'online' && !heartbeatStale
+      return { heartbeatAgeSec, heartbeatStale, healthy }
+    }
 
-    const mapleLocalOnline = (localRuntimes.length > 0 ? localRuntimes : allRuntimes).some(
-      (rt) => rt.status === 'online',
-    )
+    const localRuntimes = allRuntimes.filter(isLocalRuntime)
+    const candidateRuntimes = localRuntimes.length > 0 ? localRuntimes : allRuntimes
+    const runtimesView = candidateRuntimes.map((rt) => {
+      const { heartbeatAgeSec, heartbeatStale } = evaluateRuntime(rt)
+      return {
+        id: rt.id,
+        name: safeClean(rt.name, 120),
+        provider: rt.provider ?? 'unknown',
+        runtime_mode: rt.runtime_mode ?? 'unknown',
+        device_info: rt.device_info ? safeClean(rt.device_info, 120) : null,
+        status: rt.status ?? 'offline',
+        last_seen_at: rt.last_seen_at ?? null,
+        heartbeat_age_sec: heartbeatAgeSec,
+        heartbeat_stale: heartbeatStale,
+      }
+    })
+
+    const mapleLocalOnline = candidateRuntimes.some((rt) => evaluateRuntime(rt).healthy)
 
     let targetType: 'agent' | 'squad' | 'member' | 'unassigned' | 'workspace' = 'workspace'
     let targetId: string | undefined = params.squad_id ?? params.assignee_id
@@ -619,12 +654,19 @@ export class MulticaClient {
         }
       }
       const rt = runtimeById.get(agent.runtime_id)
-      const rtOnline = rt?.status === 'online'
+      const rtEval = rt ? evaluateRuntime(rt) : null
+      const rtOnline = rtEval?.healthy ?? false
       if (!rt) {
         warnings.push(`Runtime ${agent.runtime_id} bound to ${safeClean(agent.name, 80)} was not found.`)
-      } else if (!rtOnline) {
+      } else if (rt.status !== 'online') {
         warnings.push(
           `Runtime ${safeClean(rt.name, 80)} for ${safeClean(agent.name, 80)} is ${rt.status ?? 'offline'}.`,
+        )
+      } else if (rtEval?.heartbeatStale) {
+        warnings.push(
+          rtEval.heartbeatAgeSec === null
+            ? `Runtime ${safeClean(rt.name, 80)} for ${safeClean(agent.name, 80)} has a stale/missing heartbeat.`
+            : `Runtime ${safeClean(rt.name, 80)} for ${safeClean(agent.name, 80)} heartbeat is stale (${rtEval.heartbeatAgeSec}s > ${maxHeartbeatAgeSec}s).`,
         )
       }
       return {
@@ -634,8 +676,12 @@ export class MulticaClient {
         agent_status: agent.status ?? 'unknown',
         runtime_id: agent.runtime_id,
         runtime_name: rt ? safeClean(rt.name, 80) : null,
-        runtime_status: rt?.status ?? 'missing',
-        heartbeat_age_sec: rt ? computeHeartbeatAgeSec(rt.last_seen_at, nowMs) : null,
+        runtime_status: !rt
+          ? 'missing'
+          : rt.status === 'online' && rtEval?.heartbeatStale
+            ? 'stale'
+            : (rt.status ?? 'offline'),
+        heartbeat_age_sec: rtEval?.heartbeatAgeSec ?? null,
         ready: rtOnline,
       }
     }
@@ -722,6 +768,7 @@ export class MulticaClient {
 
     return {
       checked_at: new Date(nowMs).toISOString(),
+      max_heartbeat_age_sec: maxHeartbeatAgeSec,
       maple_local_online: mapleLocalOnline,
       ready_for_fast_execution: readyForFastExecution,
       runtimes: runtimesView,

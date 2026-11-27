@@ -36,16 +36,21 @@ const RUNTIME_CB_UUID = '5fdc469e-ab62-4bec-be34-d80494ab6330'
 
 function makeMulticaFixture(options: {
   codebuddyOnline?: boolean
+  codebuddyStale?: boolean
+  prShape?: 'object' | 'array' | 'malformed'
   failPrs?: boolean
   failComments?: boolean
   missingSquadMember?: boolean
   statusOverride?: Record<string, number>
+  delayCreateIssue?: Promise<void>
+  failFirstCreateIssue?: boolean
   onCreateIssue?: (body: Record<string, unknown>) => void
   onCreateComment?: (issueId: string, body: Record<string, unknown>) => void
 } = {}) {
   const nowIso = new Date(Date.now() - 15_000).toISOString()
   const staleIso = new Date(Date.now() - 600_000).toISOString()
   let createdIssues = 0
+  let createIssueAttempts = 0
   let createdComments = 0
 
   const handler = async (request: Request) => {
@@ -162,7 +167,7 @@ function makeMulticaFixture(options: {
 
     if (request.method === 'GET' && url.pathname === `/api/issues/${ISSUE_UUID}/pull-requests`) {
       if (options.failPrs) return Response.json({ error: 'PR fetch failed' }, { status: 500 })
-      return Response.json([
+      const prRows = [
         {
           id: 'pr-1',
           provider: 'github',
@@ -175,11 +180,24 @@ function makeMulticaFixture(options: {
           branch: 'pola-3/phase-1-unified-bridge',
           merged_at: null,
           closed_at: null,
-          mergeable_state: 'clean',
+          mergeable_state: null,
+          merge_state_status: 'clean',
           pr_created_at: nowIso,
           pr_updated_at: nowIso,
         },
-      ])
+      ]
+      if (options.prShape === 'array') return Response.json(prRows)
+      if (options.prShape === 'malformed') return Response.json({ unexpected: true })
+      return Response.json({
+        auto_complete: {
+          issue_disabled: false,
+          pull_request_ids: ['pr-1'],
+          state: 'waiting',
+          target_status: 'done',
+          workspace_enabled: true,
+        },
+        pull_requests: prRows,
+      })
     }
 
     if (request.method === 'GET' && url.pathname === `/api/issues/${ISSUE_UUID}/comments`) {
@@ -203,6 +221,11 @@ function makeMulticaFixture(options: {
     }
 
     if (request.method === 'POST' && url.pathname === '/api/issues') {
+      createIssueAttempts++
+      if (options.delayCreateIssue) await options.delayCreateIssue
+      if (options.failFirstCreateIssue && createIssueAttempts === 1) {
+        return Response.json({ error: 'Transient upstream error' }, { status: 503 })
+      }
       createdIssues++
       const body = (await request.json()) as Record<string, unknown>
       options.onCreateIssue?.(body)
@@ -394,6 +417,7 @@ function makeMulticaFixture(options: {
 
     if (request.method === 'GET' && url.pathname === '/api/runtimes') {
       const cbOnline = options.codebuddyOnline ?? true
+      const cbStale = options.codebuddyStale ?? false
       return Response.json([
         {
           id: RUNTIME_AGY_UUID,
@@ -411,7 +435,7 @@ function makeMulticaFixture(options: {
           runtime_mode: 'local',
           device_info: 'Maple.local · 2.161.2',
           status: cbOnline ? 'online' : 'offline',
-          last_seen_at: cbOnline ? nowIso : staleIso,
+          last_seen_at: cbOnline && !cbStale ? nowIso : staleIso,
         },
       ])
     }
@@ -1138,5 +1162,154 @@ test('upstream 401/500/redirect errors, auto payload-hash dedup, notify rate lim
   const setupLink = (await setupLinkRes.json()) as { url: string; session_id: string }
   assert.match(setupLink.url, /\/v1\/setup\/browser\/[0-9a-f]{64}$/)
   assert.equal(setupLink.session_id, 'multica-ops-chat')
+})
+
+test('review regressions: PR object/array/malformed shapes, stale heartbeat readiness, omitted inbox read flag, and concurrent write reservation', async (t) => {
+  // B2: bare-array fallback still works AND malformed shape records warning + partial: true
+  const arrayFixture = makeMulticaFixture({ prShape: 'array' })
+  const arrayWorker = await startConfiguredWorker(arrayFixture.handler, DEFAULT_BRIDGE_ENV)
+  t.after(() => arrayWorker.close())
+  const arrayClient = await connect(
+    new URL('/mcp/multica', arrayWorker.url),
+    DEFAULT_BRIDGE_ENV.MCP_MUSE_TO_MULTICA_TOKEN,
+  )
+  t.after(() => arrayClient.close())
+  const arrayDetail = (
+    await arrayClient.callTool({ name: 'get_issue', arguments: { issue_id: ISSUE_UUID } })
+  ).structuredContent
+  assertRecord(arrayDetail)
+  assert.equal(arrayDetail.partial, false)
+  assert.equal((arrayDetail.pull_requests as Array<Record<string, unknown>>)[0].mergeable_state, 'clean')
+
+  const malformedFixture = makeMulticaFixture({ prShape: 'malformed' })
+  const malformedWorker = await startConfiguredWorker(malformedFixture.handler, DEFAULT_BRIDGE_ENV)
+  t.after(() => malformedWorker.close())
+  const malformedClient = await connect(
+    new URL('/mcp/multica', malformedWorker.url),
+    DEFAULT_BRIDGE_ENV.MCP_MUSE_TO_MULTICA_TOKEN,
+  )
+  t.after(() => malformedClient.close())
+  const malformedDetail = (
+    await malformedClient.callTool({ name: 'get_issue', arguments: { issue_id: ISSUE_UUID } })
+  ).structuredContent
+  assertRecord(malformedDetail)
+  assert.equal(malformedDetail.partial, true)
+  assert.ok((malformedDetail.warnings as string[]).some((w) => /pull-request/i.test(w)))
+
+  // M3: runtime with status=online but stale heartbeat (>90s) is NOT ready unless threshold raised
+  const staleFixture = makeMulticaFixture({ codebuddyOnline: true, codebuddyStale: true })
+  const staleWorker = await startConfiguredWorker(staleFixture.handler, DEFAULT_BRIDGE_ENV)
+  t.after(() => staleWorker.close())
+  const staleClient = await connect(
+    new URL('/mcp/multica', staleWorker.url),
+    DEFAULT_BRIDGE_ENV.MCP_MUSE_TO_MULTICA_TOKEN,
+  )
+  t.after(() => staleClient.close())
+
+  const staleSquad = (
+    await staleClient.callTool({
+      name: 'check_execution_readiness',
+      arguments: { squad_id: SQUAD_WEBSITE_UUID },
+    })
+  ).structuredContent
+  assertRecord(staleSquad)
+  assert.equal(staleSquad.ready_for_fast_execution, false)
+  assert.ok((staleSquad.warnings as string[]).some((w) => /stale/i.test(w)))
+
+  const relaxedSquad = (
+    await staleClient.callTool({
+      name: 'check_execution_readiness',
+      arguments: { squad_id: SQUAD_WEBSITE_UUID, max_heartbeat_age_sec: 1200 },
+    })
+  ).structuredContent
+  assertRecord(relaxedSquad)
+  assert.equal(relaxedSquad.ready_for_fast_execution, true)
+
+  // M4: inbox item omitting `read` field is treated as unread
+  const omittedReadWorker = await startConfiguredWorker(
+    (req) => {
+      if (new URL(req.url).pathname === '/api/inbox') {
+        return Response.json([
+          {
+            id: 'inbox-omitted-read',
+            type: 'mention',
+            severity: 'action_required',
+            issue_id: ISSUE_UUID,
+            issue_identifier: 'POLA-3',
+            title: 'Unread without explicit read flag',
+            body: 'Check this',
+            archived: false,
+            created_at: new Date().toISOString(),
+            issue_status: 'blocked',
+          },
+        ])
+      }
+      return new Response(null, { status: 404 })
+    },
+    DEFAULT_BRIDGE_ENV,
+  )
+  t.after(() => omittedReadWorker.close())
+  const inboxClient = await connect(
+    new URL('/mcp/multica', omittedReadWorker.url),
+    DEFAULT_BRIDGE_ENV.MCP_MUSE_TO_MULTICA_TOKEN,
+  )
+  t.after(() => inboxClient.close())
+  const inboxRes = (await inboxClient.callTool({ name: 'list_unread_inbox', arguments: {} }))
+    .structuredContent
+  assertRecord(inboxRes)
+  assert.equal((inboxRes.items as unknown[]).length, 1)
+
+  // M2: concurrent duplicate create_issue calls only trigger ONE upstream POST, and failed POST releases reservation
+  let releasePost!: () => void
+  const gate = new Promise<void>((resolve) => {
+    releasePost = resolve
+  })
+  const concFixture = makeMulticaFixture({ delayCreateIssue: gate })
+  const concWorker = await startConfiguredWorker(concFixture.handler, DEFAULT_BRIDGE_ENV)
+  t.after(() => concWorker.close())
+  const c1 = await connect(
+    new URL('/mcp/multica', concWorker.url),
+    DEFAULT_BRIDGE_ENV.MCP_MUSE_TO_MULTICA_TOKEN,
+  )
+  const c2 = await connect(
+    new URL('/mcp/multica', concWorker.url),
+    DEFAULT_BRIDGE_ENV.MCP_MUSE_TO_MULTICA_TOKEN,
+  )
+  t.after(() => Promise.all([c1.close(), c2.close()]))
+
+  const reqArgs = { title: 'Concurrent create', idempotency_key: 'conc-key-1' }
+  const p1 = c1.callTool({ name: 'create_issue', arguments: reqArgs })
+  const p2 = c2.callTool({ name: 'create_issue', arguments: reqArgs })
+  await new Promise((r) => setTimeout(r, 60))
+  releasePost()
+  const [r1, r2] = await Promise.all([p1, p2])
+  assert.equal(concFixture.createdIssues, 1)
+  const errors = [r1, r2].filter((r) => r.isError)
+  const successes = [r1, r2].filter((r) => !r.isError)
+  assert.equal(successes.length, 1)
+  assert.equal(errors.length, 1)
+  assert.match(JSON.stringify(errors[0].content), /in progress/i)
+
+  // Failed first POST aborts reservation so retry with same idempotency_key succeeds
+  const retryFixture = makeMulticaFixture({ failFirstCreateIssue: true })
+  const retryWorker = await startConfiguredWorker(retryFixture.handler, DEFAULT_BRIDGE_ENV)
+  t.after(() => retryWorker.close())
+  const retryClient = await connect(
+    new URL('/mcp/multica', retryWorker.url),
+    DEFAULT_BRIDGE_ENV.MCP_MUSE_TO_MULTICA_TOKEN,
+  )
+  t.after(() => retryClient.close())
+
+  const firstAttempt = await retryClient.callTool({
+    name: 'create_issue',
+    arguments: { title: 'Retryable task', idempotency_key: 'retry-key-1' },
+  })
+  assert.equal(firstAttempt.isError, true)
+  const secondAttempt = await retryClient.callTool({
+    name: 'create_issue',
+    arguments: { title: 'Retryable task', idempotency_key: 'retry-key-1' },
+  })
+  assert.notEqual(secondAttempt.isError, true)
+  assert.equal(retryFixture.createdIssues, 1)
 })
 

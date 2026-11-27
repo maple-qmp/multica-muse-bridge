@@ -11,7 +11,10 @@ import {
 import { sanitizeRequiredText, sanitizeText, sha256Hex } from '../guards/sanitize.ts'
 import type { Inbox } from '../inbox.ts'
 
-type WriteGuard = Pick<DurableObjectStub<Inbox>, 'prepareMulticaWrite' | 'commitMulticaWrite'>
+type WriteGuard = Pick<
+  DurableObjectStub<Inbox>,
+  'prepareMulticaWrite' | 'commitMulticaWrite' | 'abortMulticaWrite'
+>
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
 const controlledWrite = { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
@@ -60,6 +63,9 @@ async function runGuardedWrite<T extends Record<string, unknown>>(
     const cached = JSON.parse(decision.responseJson) as Record<string, unknown>
     return ok({ ...cached, deduplicated: true })
   }
+  if (decision.status === 'in_flight') {
+    return fail('An identical write request with this idempotency key is already in progress. Wait briefly and retry.')
+  }
   if (decision.status === 'conflict') {
     return fail('idempotency_key was already used with a different request payload.')
   }
@@ -67,7 +73,13 @@ async function runGuardedWrite<T extends Record<string, unknown>>(
     return fail('Multica write rate limit reached (10 writes/minute). Retry in 60 seconds.')
   }
 
-  const created = await execute()
+  let created: T
+  try {
+    created = await execute()
+  } catch (error) {
+    await guard.abortMulticaWrite({ action, key, payloadHash }).catch(() => {})
+    throw error
+  }
   await guard.commitMulticaWrite({
     action,
     key,
@@ -211,6 +223,7 @@ export async function handleMulticaMcp(
         assignee_id: z.uuid().optional(),
         squad_id: z.uuid().optional(),
         issue_id: z.string().trim().min(1).max(64).optional(),
+        max_heartbeat_age_sec: z.number().int().min(10).max(3600).optional(),
       },
       annotations: readOnly,
     },

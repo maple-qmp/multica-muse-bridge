@@ -651,6 +651,10 @@ export class Inbox extends DurableObject<MuseBindings> {
     this.queue.commitMulticaWrite(input)
   }
 
+  abortMulticaWrite(input: { action: string; key: string; payloadHash: string }) {
+    this.queue.abortMulticaWrite(input)
+  }
+
   getMulticaBridgeHealth() {
     const setup = this.getSetupStatus()
     const active = this.queue.getActiveSideChat()

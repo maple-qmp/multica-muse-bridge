@@ -17,7 +17,7 @@ This Worker extends the `Code-Hex/MuseKnock` SQLite Durable Object baseline with
 ## Cloudflare Workers Free Plan Notes
 
 - Uses a single **SQLite-backed Durable Object** (`Inbox`) within the Cloudflare Workers Free Plan (100k requests/day, 30s DO CPU limit).
-- Unused `*/5 * * * *` polling Cron has been removed from `wrangler.jsonc` to avoid 288 idle DO wakeups/day.
+- The `*/5 * * * *` polling Cron is **intentionally disabled** in `wrangler.jsonc` (Bluesky/Discord polling no longer runs in production, avoiding 288 daily DO wakeups; DO alarm delivery for `/mcp/muse` and inbound webhooks is unaffected).
 - `wrangler.jsonc` enables `CIRCUIT_BREAKER` by default (`maxAttempts: 100`, `maxAttemptsPerSource: 50`, `suppressReturns: true`).
   - **Cumulative attempt budget (no sliding-window reset):** `maxAttempts` (global) and `maxAttemptsPerSource` (e.g. `source: "multica"`) count **cumulative delivery attempts**, not a rolling time window — every delivery attempt decrements the budget regardless of whether it succeeds, retries, or fails.
   - **Choose the default budget before first deploy:** Changing `CIRCUIT_BREAKER` in `wrangler.jsonc` **does not** automatically update the persisted budget in an already-initialized Durable Object (`delivery_breaker` initializes with `INSERT ... ON CONFLICT DO NOTHING`). New limits only take effect after the current budget is exhausted and a human operator calls `POST /admin/breaker/rearm` with the current `expected_generation`.
