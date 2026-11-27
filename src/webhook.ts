@@ -19,6 +19,12 @@ export type WorkerEnv = {
     WECOM_TOKEN?: string
     WECOM_ENCODING_AES_KEY?: string
     WECOM_CORP_ID?: string
+    MCP_MUSE_TO_MULTICA_TOKEN?: string
+    MCP_MULTICA_TO_MUSE_TOKEN?: string
+    MULTICA_API_BASE_URL?: string
+    MULTICA_APP_URL?: string
+    MULTICA_WORKSPACE_ID?: string
+    MULTICA_PAT?: string
   }
 }
 

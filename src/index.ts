@@ -8,6 +8,8 @@ import { timingSafeEqual } from 'hono/utils/buffer'
 import { distinctBearerTokens } from './bearer-tokens.ts'
 import { browserSetupHeaders, browserSetupPage, setupFailureText, setupLanguage } from './browser-setup-page.ts'
 import { handleMcp, type McpRole } from './mcp.ts'
+import { handleMulticaMcp } from './mcp/multica-server.ts'
+import { handleMuseMcp } from './mcp/muse-server.ts'
 import { registerProvider } from './provider.ts'
 import { settingsHeaders, settingsLanding, settingsPage } from './settings-page.ts'
 import { github } from './providers/github.ts'
@@ -32,6 +34,8 @@ const checkTokenRoles: MiddlewareHandler<WorkerEnv> = async (c, next) => {
   }
   return next()
 }
+
+app.get('/health', (c) => c.json({ ok: true, service: 'multica-muse-bridge' }))
 
 registerProvider(app, 'github', github)
 registerProvider(app, 'line', line)
@@ -214,11 +218,35 @@ settings.post('/', bodyLimit({ maxSize: 4 * 1024 }), async c => {
 })
 app.route('/v1/setup/settings', settings)
 
+const multicaMcp = new Hono<WorkerEnv>()
+multicaMcp.use('/', checkTokenRoles)
+multicaMcp.use(
+  '/',
+  bearerAuth<WorkerEnv>({
+    verifyToken: async (token, c) =>
+      Boolean(c.env.MCP_MUSE_TO_MULTICA_TOKEN && (await matches(token, c.env.MCP_MUSE_TO_MULTICA_TOKEN))),
+  }),
+)
+multicaMcp.all('/', (c) => handleMulticaMcp(c.req.raw, c.env))
+app.route('/mcp/multica', multicaMcp)
+
+const museMcp = new Hono<WorkerEnv>()
+museMcp.use('/', checkTokenRoles)
+museMcp.use(
+  '/',
+  bearerAuth<WorkerEnv>({
+    verifyToken: async (token, c) =>
+      Boolean(c.env.MCP_MULTICA_TO_MUSE_TOKEN && (await matches(token, c.env.MCP_MULTICA_TO_MUSE_TOKEN))),
+  }),
+)
+museMcp.all('/', (c) => handleMuseMcp(c.req.raw, inbox(c.env)))
+app.route('/mcp/muse', museMcp)
+
 type McpEnv = WorkerEnv & { Variables: { role: McpRole } }
 const mcp = new Hono<McpEnv>()
-mcp.use('*', checkTokenRoles)
+mcp.use('/', checkTokenRoles)
 mcp.use(
-  '*',
+  '/',
   bearerAuth<McpEnv>({
     verifyToken: async (token, c) => {
       if (await matches(token, c.env.MCP_ADMIN_TOKEN)) c.set('role', 'admin')
