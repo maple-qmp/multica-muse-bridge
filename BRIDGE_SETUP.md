@@ -19,6 +19,8 @@ This Worker extends the `Code-Hex/MuseKnock` SQLite Durable Object baseline with
 - Uses a single **SQLite-backed Durable Object** (`Inbox`) within the Cloudflare Workers Free Plan (100k requests/day, 30s DO CPU limit).
 - Unused `*/5 * * * *` polling Cron has been removed from `wrangler.jsonc` to avoid 288 idle DO wakeups/day.
 - `wrangler.jsonc` enables `CIRCUIT_BREAKER` by default (`maxAttempts: 100`, `maxAttemptsPerSource: 50`, `suppressReturns: true`).
+  - **Cumulative attempt budget (no sliding-window reset):** `maxAttempts` (global) and `maxAttemptsPerSource` (e.g. `source: "multica"`) count **cumulative delivery attempts**, not a rolling time window — every delivery attempt decrements the budget regardless of whether it succeeds, retries, or fails.
+  - **Choose the default budget before first deploy:** Changing `CIRCUIT_BREAKER` in `wrangler.jsonc` **does not** automatically update the persisted budget in an already-initialized Durable Object (`delivery_breaker` initializes with `INSERT ... ON CONFLICT DO NOTHING`). New limits only take effect after the current budget is exhausted and a human operator calls `POST /admin/breaker/rearm` with the current `expected_generation`.
 
 ## Deployment Steps (Phase 2)
 
@@ -62,12 +64,14 @@ This Worker extends the `Code-Hex/MuseKnock` SQLite Durable Object baseline with
    - Authorize **only** `Mika` and `Lead` (never `Engineer` or `Reviewer`).
 
 6. **Manual Circuit Breaker Recovery (Human Only)**:
+   - Because `CIRCUIT_BREAKER` tracks **cumulative delivery attempts** (every successful, retried, or failed attempt consumes budget with no automatic time-window reset), deliveries will stop once either `maxAttemptsPerSource` (default `50` for `multica`) or global `maxAttempts` (default `100`) is reached until manually rearmed.
+   - Updating `CIRCUIT_BREAKER` in `wrangler.jsonc` **will not** change the active limits in an already-initialized Durable Object (`delivery_breaker` uses `INSERT ... ON CONFLICT DO NOTHING` on startup). Updated limits are applied only after the current budget is exhausted and you run `POST /admin/breaker/rearm` with the matching `expected_generation` (so decide on an appropriate default budget before your first deployment).
    ```sh
    # 1. Inspect current generation
    curl "https://<worker-url>/admin/status" \
      -H "Authorization: Bearer ${ADMIN_RECOVERY_TOKEN}"
 
-   # 2. Rearm with exact expected_generation
+   # 2. Rearm with exact expected_generation (resets budgets and applies updated CIRCUIT_BREAKER config)
    curl -X POST "https://<worker-url>/admin/breaker/rearm" \
      -H "Authorization: Bearer ${ADMIN_RECOVERY_TOKEN}" \
      -H "Content-Type: application/json" \
