@@ -7,7 +7,10 @@ import { bearerAuth } from 'hono/bearer-auth'
 import { timingSafeEqual } from 'hono/utils/buffer'
 import { distinctBearerTokens } from './bearer-tokens.ts'
 import { browserSetupHeaders, browserSetupPage, setupFailureText, setupLanguage } from './browser-setup-page.ts'
+import { createAdminRoutes } from './admin/routes.ts'
 import { handleMcp, type McpRole } from './mcp.ts'
+import { handleMulticaMcp } from './mcp/multica-server.ts'
+import { handleMuseBridgeMcp } from './mcp/muse-server.ts'
 import { registerProvider } from './provider.ts'
 import { settingsHeaders, settingsLanding, settingsPage } from './settings-page.ts'
 import { github } from './providers/github.ts'
@@ -28,10 +31,25 @@ const matches = (token: string, secret: string | undefined) =>
 
 const checkTokenRoles: MiddlewareHandler<WorkerEnv> = async (c, next) => {
   if (!distinctBearerTokens(c.env)) {
-    return c.text('Use distinct tokens for Telegram, the custom webhook and each MCP role.', 503)
+    return c.text('Use distinct tokens for Telegram, the custom webhook, Multica PAT and each MCP/admin role.', 503)
   }
   return next()
 }
+
+const requireConfiguredToken = (
+  select: (env: WorkerEnv['Bindings']) => string | undefined,
+  label: string,
+): MiddlewareHandler<WorkerEnv> => async (c, next) => {
+  if (!select(c.env)?.trim()) {
+    return c.text(`${label} is not configured.`, 503)
+  }
+  return next()
+}
+
+app.get('/health', (c) => {
+  c.header('Cache-Control', 'no-store')
+  return c.json({ ok: true, service: 'multica-muse-bridge' })
+})
 
 registerProvider(app, 'github', github)
 registerProvider(app, 'line', line)
@@ -213,6 +231,42 @@ settings.post('/', bodyLimit({ maxSize: 4 * 1024 }), async c => {
   return c.redirect(`/v1/setup/settings?lang=${setupLanguage(c.req.raw)}&saved=1${source}`, 303)
 })
 app.route('/v1/setup/settings', settings)
+
+const multicaMcp = new Hono<WorkerEnv>()
+multicaMcp.use(
+  '*',
+  checkTokenRoles,
+  requireConfiguredToken((env) => env.MCP_MUSE_TO_MULTICA_TOKEN, 'MCP_MUSE_TO_MULTICA_TOKEN'),
+  bearerAuth<WorkerEnv>({
+    verifyToken: (token, c) => matches(token, c.env.MCP_MUSE_TO_MULTICA_TOKEN),
+  }),
+)
+multicaMcp.all('/', (c) => handleMulticaMcp(c.req.raw, c.env, inbox(c.env)))
+app.route('/mcp/multica', multicaMcp)
+
+const museBridgeMcp = new Hono<WorkerEnv>()
+museBridgeMcp.use(
+  '*',
+  checkTokenRoles,
+  requireConfiguredToken((env) => env.MCP_MULTICA_TO_MUSE_TOKEN, 'MCP_MULTICA_TO_MUSE_TOKEN'),
+  bearerAuth<WorkerEnv>({
+    verifyToken: (token, c) => matches(token, c.env.MCP_MULTICA_TO_MUSE_TOKEN),
+  }),
+)
+museBridgeMcp.all('/', (c) => handleMuseBridgeMcp(c.req.raw, inbox(c.env)))
+app.route('/mcp/muse', museBridgeMcp)
+
+const admin = new Hono<WorkerEnv>()
+admin.use(
+  '*',
+  checkTokenRoles,
+  requireConfiguredToken((env) => env.ADMIN_RECOVERY_TOKEN, 'ADMIN_RECOVERY_TOKEN'),
+  bearerAuth<WorkerEnv>({
+    verifyToken: (token, c) => matches(token, c.env.ADMIN_RECOVERY_TOKEN),
+  }),
+)
+admin.route('/', createAdminRoutes())
+app.route('/admin', admin)
 
 type McpEnv = WorkerEnv & { Variables: { role: McpRole } }
 const mcp = new Hono<McpEnv>()
