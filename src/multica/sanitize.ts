@@ -1,11 +1,39 @@
 import { z } from 'zod'
 
 const controlChars = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g
+const bidiAndZeroWidthChars = /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g
+const ipv4Pattern = /^(?:\d{1,3}\.){3}\d{1,3}$/
 
 export function sanitizeText(value: string, maxLength: number): string {
-  const cleaned = value.replace(controlChars, '').trim()
+  const cleaned = value
+    .replace(controlChars, '')
+    .replace(bidiAndZeroWidthChars, '')
+    .trim()
   if (cleaned.length <= maxLength) return cleaned
   return cleaned.slice(0, Math.max(0, maxLength - 1)).trimEnd() + '…'
+}
+
+function sanitizedNonEmptyString(fieldName: string, maxLength: number) {
+  return z
+    .string()
+    .transform((value) => sanitizeText(value, maxLength))
+    .refine((value) => value.length >= 1, `${fieldName} must contain visible non-control text`)
+}
+
+function isSafePublicHttpsUrl(raw: string): boolean {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return false
+  }
+  if (url.protocol !== 'https:') return false
+  if (url.username || url.password) return false
+  const host = url.hostname.toLowerCase()
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return false
+  if (host.startsWith('[') || host.includes(':')) return false
+  if (ipv4Pattern.test(host)) return false
+  return host.includes('.')
 }
 
 export const notifyMuseInputSchema = z.object({
@@ -13,14 +41,13 @@ export const notifyMuseInputSchema = z.object({
   issue_key: z.string().trim().regex(/^[A-Z][A-Z0-9_-]{0,15}-\d{1,8}$/, 'Expected issue key like POLA-3'),
   issue_id: z.uuid(),
   thread_id: z.uuid().optional(),
-  title: z.string().trim().min(1).max(120),
-  summary: z.string().trim().min(1).max(1000),
-  action_needed: z.string().trim().min(1).max(400),
+  title: sanitizedNonEmptyString('title', 120),
+  summary: sanitizedNonEmptyString('summary', 1000),
+  action_needed: sanitizedNonEmptyString('action_needed', 400),
   pr_url: z
     .string()
     .trim()
-    .url()
-    .refine((value) => value.startsWith('https://'), 'pr_url must use https://')
+    .refine(isSafePublicHttpsUrl, 'pr_url must be a public https:// URL without credentials or IP literals')
     .optional(),
   no_callback_required: z.boolean().default(false),
   idempotency_key: z
@@ -66,7 +93,15 @@ export async function buildMulticaNotification(input: NotifyMuseInput): Promise<
     no_callback_required: input.no_callback_required,
   }
 
-  const keyBasis = `${payload.issue_id}:${payload.event_type}:${payload.title}:${payload.summary}:${payload.action_needed}`
+  const keyBasis = [
+    payload.issue_id,
+    payload.event_type,
+    payload.thread_id ?? '',
+    payload.pr_url ?? '',
+    payload.title,
+    payload.summary,
+    payload.action_needed,
+  ].join(':')
   const fallbackKey = `multica-${payload.event_type}-${(await sha256Hex(keyBasis)).slice(0, 24)}`
 
   return {

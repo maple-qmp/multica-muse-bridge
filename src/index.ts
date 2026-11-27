@@ -227,7 +227,7 @@ multicaMcp.use(
       Boolean(c.env.MCP_MUSE_TO_MULTICA_TOKEN && (await matches(token, c.env.MCP_MUSE_TO_MULTICA_TOKEN))),
   }),
 )
-multicaMcp.all('/', (c) => handleMulticaMcp(c.req.raw, c.env))
+multicaMcp.all('/', (c) => handleMulticaMcp(c.req.raw, c.env, inbox(c.env)))
 app.route('/mcp/multica', multicaMcp)
 
 const museMcp = new Hono<WorkerEnv>()
@@ -244,9 +244,9 @@ app.route('/mcp/muse', museMcp)
 
 type McpEnv = WorkerEnv & { Variables: { role: McpRole } }
 const mcp = new Hono<McpEnv>()
-mcp.use('/', checkTokenRoles)
+mcp.use('*', checkTokenRoles)
 mcp.use(
-  '/',
+  '*',
   bearerAuth<McpEnv>({
     verifyToken: async (token, c) => {
       if (await matches(token, c.env.MCP_ADMIN_TOKEN)) c.set('role', 'admin')

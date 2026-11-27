@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
+import type { Inbox } from '../inbox.ts'
 import {
   allowedIssueCreateStatuses,
   allowedIssuePriorities,
@@ -10,8 +11,16 @@ import {
 } from '../multica/client.ts'
 import type { WorkerEnv } from '../webhook.ts'
 
+export type MulticaWriteGuardControls = Pick<
+  DurableObjectStub<Inbox>,
+  'checkMulticaWrite' | 'recordMulticaWrite'
+>
+
 const readOnly = { readOnlyHint: true, openWorldHint: false }
-const controlledWrite = { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+const controlledWrite = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+
+const explicitIdempotencyTtlMs = 24 * 60 * 60_000
+const automaticIdempotencyTtlMs = 5 * 60_000
 
 function result(data: object): CallToolResult {
   return { structuredContent: { ...data }, content: [{ type: 'text', text: JSON.stringify(data) }] }
@@ -32,9 +41,56 @@ async function runTool<T extends object>(action: () => Promise<T>): Promise<Call
   }
 }
 
+async function computeWriteKey(operation: string, explicitKey: string | undefined, payload: unknown): Promise<{
+  key: string
+  ttlMs: number
+}> {
+  if (explicitKey) {
+    return {
+      key: `explicit:${operation}:${explicitKey}`,
+      ttlMs: explicitIdempotencyTtlMs,
+    }
+  }
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(payload)))
+  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+  return {
+    key: `auto:${operation}:${hex.slice(0, 32)}`,
+    ttlMs: automaticIdempotencyTtlMs,
+  }
+}
+
+async function runGuardedWrite<T extends object>(
+  inbox: MulticaWriteGuardControls,
+  operation: string,
+  explicitKey: string | undefined,
+  canonicalPayload: unknown,
+  action: () => Promise<T>,
+): Promise<CallToolResult> {
+  try {
+    const { key, ttlMs } = await computeWriteKey(operation, explicitKey, canonicalPayload)
+    const guard = await inbox.checkMulticaWrite(key, ttlMs)
+    if (guard.status === 'duplicate') {
+      const cached = JSON.parse(guard.resultJson) as Record<string, unknown>
+      return result({ ...cached, deduplicated: true })
+    }
+    if (guard.status === 'rate_limited') {
+      return failure('Multica write rate limit reached (max 10 writes/minute). Retry shortly.')
+    }
+    const created = await action()
+    await inbox.recordMulticaWrite(key, JSON.stringify(created))
+    return result({ ...created, deduplicated: false })
+  } catch (error) {
+    if (error instanceof MulticaApiError) {
+      return failure(`Multica API error (${error.status}): ${error.message}`)
+    }
+    return failure('Unexpected error communicating with Multica.')
+  }
+}
+
 export async function handleMulticaMcp(
   request: Request,
   env: WorkerEnv['Bindings'],
+  inbox: MulticaWriteGuardControls,
 ): Promise<Response> {
   const origin = request.headers.get('Origin')
   if (origin !== null && origin !== new URL(request.url).origin) {
@@ -121,7 +177,7 @@ export async function handleMulticaMcp(
     'create_issue',
     {
       description:
-        'Create a structured issue in Multica. Defaults to backlog; pass status "todo" only when the user explicitly asks to start execution immediately.',
+        'Create a structured issue in Multica. Defaults to backlog; pass status "todo" only when the user explicitly asks to start execution immediately. Protected by DO idempotency and rate limiting (10 writes/min).',
       inputSchema: {
         title: z.string().trim().min(1).max(200),
         description: z.string().trim().min(1).max(8000),
@@ -130,25 +186,33 @@ export async function handleMulticaMcp(
         project_id: z.uuid().optional(),
         assignee_id: z.uuid().optional(),
         assignee_type: z.enum(['agent', 'squad']).optional(),
+        idempotency_key: z.string().trim().regex(/^[!-~]{1,128}$/).optional(),
       },
       annotations: controlledWrite,
     },
-    async (args) => runTool(() => createMulticaClient(env).createIssue(args)),
+    async ({ idempotency_key, ...payload }) =>
+      runGuardedWrite(inbox, 'create_issue', idempotency_key, payload, () =>
+        createMulticaClient(env).createIssue(payload),
+      ),
   )
 
   server.registerTool(
     'add_issue_comment',
     {
       description:
-        'Post a comment to an issue (preferring parent_comment_id to stay in the original thread) for follow-ups, blocker answers, or user-approved sign-offs.',
+        'Post a comment to an issue (preferring parent_comment_id to stay in the original thread) for follow-ups, blocker answers, or user-approved sign-offs. Protected by DO idempotency and rate limiting (10 writes/min).',
       inputSchema: {
         issue_id: z.string().trim().min(1).max(64),
         content: z.string().trim().min(1).max(4000),
         parent_comment_id: z.uuid().optional(),
+        idempotency_key: z.string().trim().regex(/^[!-~]{1,128}$/).optional(),
       },
       annotations: controlledWrite,
     },
-    async (args) => runTool(() => createMulticaClient(env).addIssueComment(args)),
+    async ({ idempotency_key, ...payload }) =>
+      runGuardedWrite(inbox, 'add_issue_comment', idempotency_key, payload, () =>
+        createMulticaClient(env).addIssueComment(payload),
+      ),
   )
 
   const transport = new WebStandardStreamableHTTPServerTransport({

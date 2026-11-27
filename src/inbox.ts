@@ -636,4 +636,72 @@ export class Inbox extends DurableObject<MuseBindings> {
   setFilter(source: string, types: string[]) {
     return this.queue.setFilter(source, types)
   }
+
+  private ensureMulticaWriteTables() {
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS multica_write_idempotency (
+        key TEXT PRIMARY KEY,
+        result TEXT NOT NULL,
+        createdAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS multica_write_rate (
+        id TEXT PRIMARY KEY,
+        createdAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS multica_write_rate_created ON multica_write_rate(createdAt);
+    `)
+  }
+
+  checkMulticaWrite(
+    key: string,
+    ttlMs: number,
+    maxPerMinute = 10,
+  ): { status: 'allowed' } | { status: 'duplicate'; resultJson: string } | { status: 'rate_limited' } {
+    return this.ctx.storage.transactionSync(() => {
+      this.ensureMulticaWriteTables()
+      const now = Date.now()
+      this.ctx.storage.sql.exec(
+        'DELETE FROM multica_write_idempotency WHERE createdAt <= ?',
+        now - 24 * 60 * 60_000,
+      )
+      this.ctx.storage.sql.exec(
+        'DELETE FROM multica_write_rate WHERE createdAt <= ?',
+        now - 60_000,
+      )
+      const existing = this.ctx.storage.sql
+        .exec<{ result: string }>(
+          'SELECT result FROM multica_write_idempotency WHERE key = ? AND createdAt > ?',
+          key,
+          now - ttlMs,
+        )
+        .toArray()[0]
+      if (existing) {
+        return { status: 'duplicate', resultJson: existing.result }
+      }
+      const { count } = this.ctx.storage.sql
+        .exec<{ count: number }>('SELECT COUNT(*) AS count FROM multica_write_rate WHERE createdAt > ?', now - 60_000)
+        .one()
+      if (count >= maxPerMinute) {
+        return { status: 'rate_limited' }
+      }
+      this.ctx.storage.sql.exec(
+        'INSERT INTO multica_write_rate (id, createdAt) VALUES (?, ?)',
+        crypto.randomUUID(),
+        now,
+      )
+      return { status: 'allowed' }
+    })
+  }
+
+  recordMulticaWrite(key: string, resultJson: string) {
+    this.ctx.storage.transactionSync(() => {
+      this.ensureMulticaWriteTables()
+      this.ctx.storage.sql.exec(
+        'INSERT OR REPLACE INTO multica_write_idempotency (key, result, createdAt) VALUES (?, ?, ?)',
+        key,
+        resultJson,
+        Date.now(),
+      )
+    })
+  }
 }

@@ -53,12 +53,19 @@ type MulticaPullRequestRaw = {
 type MulticaInboxRaw = {
   id: string
   type?: string
+  severity?: string | null
   title?: string
-  issue_id?: string
-  issue_identifier?: string
-  actor?: string
-  summary?: string
+  body?: string | null
+  summary?: string | null
+  issue_id?: string | null
+  issue_identifier?: string | null
+  issue_status?: string | null
+  issue_priority?: string | null
+  actor_type?: string | null
+  actor_id?: string | null
+  actor?: string | null
   comment_id?: string | null
+  details?: Record<string, unknown> | null
   read?: boolean
   created_at?: string
 }
@@ -152,6 +159,25 @@ function squadMemberAgentIds(squad: MulticaSquadRaw): string[] {
   return [...ids]
 }
 
+function isLocalRuntime(runtime: { runtime_mode: string | null; name: string; device_info: string | null }): boolean {
+  if (runtime.runtime_mode) {
+    return runtime.runtime_mode === 'local'
+  }
+  return runtime.name.includes('Maple.local') || (runtime.device_info?.includes('Maple.local') ?? false)
+}
+
+function formatInboxActor(item: MulticaInboxRaw): string | null {
+  if (item.actor) return item.actor
+  if (item.actor_type && item.actor_id) return `${item.actor_type}:${item.actor_id}`
+  return item.actor_type ?? null
+}
+
+function extractInboxCommentId(item: MulticaInboxRaw): string | null {
+  if (typeof item.comment_id === 'string' && item.comment_id) return item.comment_id
+  const detailComment = item.details?.comment_id
+  return typeof detailComment === 'string' && detailComment ? detailComment : null
+}
+
 export type MulticaClientConfig = {
   apiBaseUrl: string
   appUrl?: string
@@ -166,6 +192,15 @@ export function resolveMulticaConfig(env: Partial<WorkerEnv['Bindings']>): Multi
     throw new MulticaApiError(503, 'Configure MULTICA_PAT and MULTICA_WORKSPACE_ID in Worker secrets.')
   }
   const baseRaw = env.MULTICA_API_BASE_URL?.trim() || 'https://api.multica.ai'
+  let parsedBase: URL
+  try {
+    parsedBase = new URL(baseRaw)
+  } catch {
+    throw new MulticaApiError(503, 'MULTICA_API_BASE_URL is not a valid URL.')
+  }
+  if (parsedBase.protocol !== 'https:' || parsedBase.username || parsedBase.password) {
+    throw new MulticaApiError(503, 'MULTICA_API_BASE_URL must use https:// without embedded credentials.')
+  }
   const appRaw = env.MULTICA_APP_URL?.trim()
   return {
     apiBaseUrl: baseRaw.replace(/\/+$/, ''),
@@ -239,19 +274,24 @@ export class MulticaClient {
     const limit = clamp(params.limit, 1, 30, 15)
     let issues: MulticaIssueRaw[]
     let total: number
+    let totalExact = true
 
     if (params.query?.trim()) {
+      const postFiltered = Boolean(params.status || params.priority)
+      const searchLimit = postFiltered ? 50 : limit
       const search = new URLSearchParams({
         q: params.query.trim(),
-        limit: String(limit),
+        limit: String(searchLimit),
         include_closed: 'true',
       })
+      if (params.project_id) search.set('project_id', params.project_id)
       const raw = await this.request<unknown>(`/api/issues/search?${search}`)
       issues = extractList<MulticaIssueRaw>(raw, 'issues')
       if (params.status) issues = issues.filter((issue) => issue.status === params.status)
       if (params.project_id) issues = issues.filter((issue) => issue.project_id === params.project_id)
       if (params.priority) issues = issues.filter((issue) => issue.priority === params.priority)
-      total = issues.length
+      total = postFiltered ? issues.length : extractTotal(raw, issues.length)
+      totalExact = !postFiltered
     } else {
       const search = new URLSearchParams({ limit: String(limit) })
       if (params.status) search.set('status', params.status)
@@ -264,6 +304,7 @@ export class MulticaClient {
 
     return {
       total,
+      total_exact: totalExact,
       issues: issues.slice(0, limit).map((issue) => ({
         id: issue.id,
         identifier: issue.identifier ?? null,
@@ -286,12 +327,25 @@ export class MulticaClient {
     const resolvedId = await this.resolveIssueId(params.issue_id)
     const includeThreads = params.include_recent_threads ?? true
     const threadLimit = clamp(params.thread_limit, 1, 10, 5)
+    const warnings: string[] = []
 
     const [issue, pullRequestsRaw, commentsRaw] = await Promise.all([
       this.request<MulticaIssueRaw>(`/api/issues/${encodeURIComponent(resolvedId)}`),
-      this.request<unknown>(`/api/issues/${encodeURIComponent(resolvedId)}/pull-requests`).catch(() => ({ pull_requests: [] })),
+      this.request<unknown>(`/api/issues/${encodeURIComponent(resolvedId)}/pull-requests`).catch((error) => {
+        warnings.push(
+          `Failed to load pull requests: ${error instanceof Error ? error.message : 'unknown error'}`,
+        )
+        return { pull_requests: [] }
+      }),
       includeThreads
-        ? this.request<unknown>(`/api/issues/${encodeURIComponent(resolvedId)}/comments?roots_only=true&summary=true`).catch(() => [])
+        ? this.request<unknown>(`/api/issues/${encodeURIComponent(resolvedId)}/comments?roots_only=true&summary=true`).catch(
+            (error) => {
+              warnings.push(
+                `Failed to load comment threads: ${error instanceof Error ? error.message : 'unknown error'}`,
+              )
+              return []
+            },
+          )
         : Promise.resolve([]),
     ])
 
@@ -331,6 +385,8 @@ export class MulticaClient {
       updated_at: issue.updated_at ?? null,
       pull_requests: prs,
       recent_threads: threads,
+      partial: warnings.length > 0,
+      warnings,
     }
   }
 
@@ -345,12 +401,15 @@ export class MulticaClient {
       items: unread.slice(0, limit).map((item) => ({
         id: item.id,
         type: item.type ?? 'notification',
+        severity: item.severity ?? null,
         title: item.title ?? '',
         issue_id: item.issue_id ?? null,
         issue_identifier: item.issue_identifier ?? null,
-        actor: item.actor ?? null,
-        summary: truncate(item.summary, 300).text,
-        comment_id: item.comment_id ?? null,
+        issue_status: item.issue_status ?? null,
+        issue_priority: item.issue_priority ?? null,
+        actor: formatInboxActor(item),
+        summary: truncate(item.body ?? item.summary, 300).text,
+        comment_id: extractInboxCommentId(item),
         created_at: item.created_at ?? null,
       })),
     }
@@ -416,7 +475,7 @@ export class MulticaClient {
         name: runtime.name,
         provider: runtime.provider ?? null,
         device_info: runtime.device_info ?? null,
-        runtime_mode: runtime.runtime_mode ?? 'local',
+        runtime_mode: runtime.runtime_mode ?? null,
         status: runtime.status ?? 'unknown',
         last_seen_at: runtime.last_seen_at ?? null,
         heartbeat_age_sec: heartbeatAgeSec,
@@ -430,12 +489,7 @@ export class MulticaClient {
     const squads = extractList<MulticaSquadRaw>(squadsRaw, 'squads').filter((squad) => !squad.archived_at)
     const squadById = new Map(squads.map((squad) => [squad.id, squad]))
 
-    const localRuntimes = runtimes.filter(
-      (runtime) =>
-        runtime.runtime_mode === 'local' ||
-        runtime.name.includes('Maple.local') ||
-        (runtime.device_info?.includes('Maple.local') ?? false),
-    )
+    const localRuntimes = runtimes.filter(isLocalRuntime)
     const mapleLocalOnline = localRuntimes.some((runtime) => runtime.effective_online)
 
     const effectiveSquadId =
@@ -443,61 +497,96 @@ export class MulticaClient {
     const effectiveAssigneeId =
       params.assignee_id ?? (issue?.assignee_type === 'agent' && issue.assignee_id ? issue.assignee_id : undefined)
 
-    let targetAgents: MulticaAgentRaw[] = []
+    type TargetEvaluation = {
+      agent_id: string
+      agent_name: string | null
+      agent_status: string
+      runtime_id: string | null
+      runtime_name: string | null
+      runtime_online: boolean
+    }
+
     const warnings: string[] = []
     let targetDescription = 'workspace'
+    let hasExplicitTarget = false
+    let evaluatedTargets: TargetEvaluation[] = []
+
+    const evaluateAgentList = (list: MulticaAgentRaw[], missingIds: string[] = []): TargetEvaluation[] => {
+      const present = list.map((agent) => {
+        const runtime = agent.runtime_id ? runtimeById.get(agent.runtime_id) ?? null : null
+        const bound = Boolean(agent.runtime_bound ?? agent.runtime_id)
+        const online = Boolean(bound && runtime?.effective_online)
+        if (!bound) warnings.push(`Agent ${agent.name} has no bound runtime.`)
+        else if (!runtime) warnings.push(`Agent ${agent.name} points to missing runtime ${agent.runtime_id}.`)
+        else if (!runtime.effective_online) {
+          warnings.push(
+            `Runtime ${runtime.name} for ${agent.name} is ${runtime.status} (heartbeat age: ${runtime.heartbeat_age_sec ?? 'unknown'}s).`,
+          )
+        }
+        return {
+          agent_id: agent.id,
+          agent_name: agent.name,
+          agent_status: agent.status ?? 'unknown',
+          runtime_id: agent.runtime_id ?? null,
+          runtime_name: runtime?.name ?? null,
+          runtime_online: online,
+        }
+      })
+
+      const missing = missingIds.map((id) => {
+        warnings.push(`Squad ${targetDescription.replace(/^squad:/, '')} references missing or archived agent ${id}.`)
+        return {
+          agent_id: id,
+          agent_name: null,
+          agent_status: 'missing',
+          runtime_id: null,
+          runtime_name: null,
+          runtime_online: false,
+        }
+      })
+
+      return [...present, ...missing]
+    }
 
     if (effectiveSquadId) {
       const squad = squadById.get(effectiveSquadId)
       if (!squad) throw new MulticaApiError(404, `Squad ${effectiveSquadId} was not found.`)
+      hasExplicitTarget = true
       targetDescription = `squad:${squad.name}`
       const memberIds = squadMemberAgentIds(squad)
-      targetAgents = memberIds.map((id) => agentById.get(id)).filter((a): a is MulticaAgentRaw => Boolean(a))
-      if (!targetAgents.length) warnings.push(`Squad ${squad.name} has no active agents.`)
+      const found = memberIds.map((id) => agentById.get(id)).filter((a): a is MulticaAgentRaw => Boolean(a))
+      const missingIds = memberIds.filter((id) => !agentById.has(id))
+      if (!memberIds.length) warnings.push(`Squad ${squad.name} has no active agents.`)
+      evaluatedTargets = evaluateAgentList(found, missingIds)
     } else if (effectiveAssigneeId) {
+      hasExplicitTarget = true
       const squadFallback = squadById.get(effectiveAssigneeId)
       const agent = agentById.get(effectiveAssigneeId)
       if (squadFallback) {
         targetDescription = `squad:${squadFallback.name}`
-        targetAgents = squadMemberAgentIds(squadFallback)
-          .map((id) => agentById.get(id))
-          .filter((a): a is MulticaAgentRaw => Boolean(a))
+        const memberIds = squadMemberAgentIds(squadFallback)
+        const found = memberIds.map((id) => agentById.get(id)).filter((a): a is MulticaAgentRaw => Boolean(a))
+        const missingIds = memberIds.filter((id) => !agentById.has(id))
+        if (!memberIds.length) warnings.push(`Squad ${squadFallback.name} has no active agents.`)
+        evaluatedTargets = evaluateAgentList(found, missingIds)
       } else if (agent) {
         targetDescription = `agent:${agent.name}`
-        targetAgents = [agent]
+        evaluatedTargets = evaluateAgentList([agent])
       } else {
         throw new MulticaApiError(404, `Assignee ${effectiveAssigneeId} was not found as an active agent or squad.`)
       }
     } else {
-      targetAgents = agents
+      evaluatedTargets = evaluateAgentList(agents)
     }
 
-    const evaluatedTargets = targetAgents.map((agent) => {
-      const runtime = agent.runtime_id ? runtimeById.get(agent.runtime_id) ?? null : null
-      const bound = Boolean(agent.runtime_bound ?? agent.runtime_id)
-      const online = Boolean(bound && runtime?.effective_online)
-      if (!bound) warnings.push(`Agent ${agent.name} has no bound runtime.`)
-      else if (!runtime) warnings.push(`Agent ${agent.name} points to missing runtime ${agent.runtime_id}.`)
-      else if (!runtime.effective_online) {
-        warnings.push(
-          `Runtime ${runtime.name} for ${agent.name} is ${runtime.status} (heartbeat age: ${runtime.heartbeat_age_sec ?? 'unknown'}s).`,
-        )
-      }
-      return {
-        agent_id: agent.id,
-        agent_name: agent.name,
-        agent_status: agent.status ?? 'unknown',
-        runtime_id: agent.runtime_id ?? null,
-        runtime_name: runtime?.name ?? null,
-        runtime_online: online,
-      }
-    })
-
-    const readyForFastExecution =
-      evaluatedTargets.length > 0 && evaluatedTargets.every((target) => target.runtime_online)
+    const readyForFastExecution = hasExplicitTarget
+      ? evaluatedTargets.length > 0 && evaluatedTargets.every((target) => target.runtime_online)
+      : evaluatedTargets.some((target) => target.runtime_online)
 
     const reason = readyForFastExecution
-      ? `All required runtimes for ${targetDescription} are online within the ${threshold}s heartbeat threshold.`
+      ? hasExplicitTarget
+        ? `All required runtimes for ${targetDescription} are online within the ${threshold}s heartbeat threshold.`
+        : `At least one workspace agent runtime is online within the ${threshold}s heartbeat threshold.`
       : warnings[0] ?? `No online runtime is ready for ${targetDescription}.`
 
     return {

@@ -1,12 +1,13 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
+import { z } from 'zod'
 import type { Inbox } from '../inbox.ts'
 import { buildMulticaNotification, notifyMuseInputSchema } from '../multica/sanitize.ts'
 
 export type MuseMcpControls = Pick<
   DurableObjectStub<Inbox>,
-  'enqueue' | 'breakerStatus' | 'getSetupStatus' | 'listSideChats'
+  'enqueue' | 'status' | 'breakerStatus' | 'getSetupStatus' | 'listSideChats'
 >
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
@@ -44,7 +45,7 @@ export async function handleMuseMcp(
     'notify_muse_sidechat',
     {
       description:
-        'Deliver a sanitized, structured Multica notification (needs_signoff, blocked_question, or digest) to the bound Muse Side Chat with deduplication, rate limiting, and circuit-breaker protection.',
+        'Queue a sanitized, structured Multica notification (needs_signoff, blocked_question, or digest) for asynchronous delivery to the bound Muse Side Chat. Returns queued (use get_muse_delivery_status to verify final send), deduplicated, rate_limited, suppressed, or breaker_open.',
       inputSchema: notifyMuseInputSchema.shape,
       annotations: {
         readOnlyHint: false,
@@ -98,18 +99,36 @@ export async function handleMuseMcp(
         return result({
           status: breakerBlocked ? 'breaker_open' : 'suppressed',
           delivery_id: receipt.id,
+          queue_state: receipt.state,
           side_chat: sideChats.active,
           breaker_state: currentBreaker.state,
         })
       }
 
       return result({
-        status: receipt.duplicate ? 'deduplicated' : 'delivered',
+        status: receipt.duplicate ? 'deduplicated' : 'queued',
         delivery_id: receipt.id,
         queue_state: receipt.state,
         side_chat: sideChats.active,
         breaker_state: breaker.state,
       })
+    },
+  )
+
+  server.registerTool(
+    'get_muse_delivery_status',
+    {
+      description:
+        'Look up the current delivery state (queued, sending, sent, unknown, suppressed, or expired) of a queued Muse notification by delivery_id.',
+      inputSchema: {
+        delivery_id: z.uuid(),
+      },
+      annotations: readOnly,
+    },
+    async ({ delivery_id }) => {
+      const delivery = await inbox.status(delivery_id.toLowerCase())
+      if (!delivery) return failure('No delivery found for this delivery_id.')
+      return result(delivery)
     },
   )
 
@@ -126,15 +145,18 @@ export async function handleMuseMcp(
         inbox.breakerStatus(),
         inbox.listSideChats(),
       ])
+      const breakerConfigured = breaker.state !== 'disabled'
       return result({
         gadget_paired: setup.deviceConfigured,
         credential_storage_ready: setup.credentialStorageReady,
         side_chat_bound: chats.active !== null,
         active_side_chat: chats.active,
         ready: setup.ready,
+        breaker_configured: breakerConfigured,
         breaker_state: breaker.state,
         breaker_remaining: 'remaining' in breaker ? breaker.remaining : null,
         multica_attempts: 'sourceAttempts' in breaker ? (breaker.sourceAttempts.multica ?? 0) : 0,
+        ...(breakerConfigured ? {} : { warning: 'CIRCUIT_BREAKER is disabled; configure it to enforce loop protection.' }),
       })
     },
   )
