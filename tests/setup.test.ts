@@ -63,17 +63,26 @@ test('local setup prepares independent access tokens and preserves existing valu
   assert.match(parseEnv(await readFile(vars, 'utf8')).CREDENTIAL_ENCRYPTION_KEY!, /^[a-f0-9]{64}$/)
 })
 
-test('the deploy button and all quick starts agree on the three deployment secrets', async () => {
+test('the deploy button and all quick starts agree on the deployment secrets', async () => {
   const initial = ['MCP_ADMIN_TOKEN', 'CREDENTIAL_ENCRYPTION_KEY', 'MUSE_SDK_TOKEN'].sort()
   const root = new URL('../', import.meta.url)
   const template = parseEnv(await readFile(new URL('.dev.vars.example', root), 'utf8'))
   assert.deepEqual(Object.keys(template).sort(), initial)
   const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'))
   assert.deepEqual(Object.keys(pkg.cloudflare.bindings).sort(), initial)
-  for (const name of ['README.md', 'README.ja.md', 'README.zh-CN.md']) {
+  for (const name of ['README.ja.md', 'README.zh-CN.md']) {
     const readme = await readFile(new URL(name, root), 'utf8')
     const quickStart = readme.split('\n## ')[1]
     const rows = [...quickStart.matchAll(/^\| `([A-Z_]+)` \|[^\n|]+\|[^\n|]+\|$/gm)]
     assert.deepEqual(rows.map(row => row[1]).sort(), initial, name)
   }
+
+  const bridgeTemplate = parseEnv(await readFile(new URL('.dev.vars.bridge.example', root), 'utf8'))
+  const bridgeSecrets = Object.entries(bridgeTemplate)
+    .filter(([, value]) => value === '')
+    .map(([key]) => key)
+    .sort()
+  const readme = await readFile(new URL('README.md', root), 'utf8')
+  const rows = [...readme.matchAll(/^\| `([A-Z_]+)` \|[^\n|]+\|[^\n|]+\|$/gm)]
+  assert.deepEqual(rows.map(row => row[1]).sort(), bridgeSecrets, 'README.md')
 })

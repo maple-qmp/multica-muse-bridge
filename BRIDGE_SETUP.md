@@ -8,7 +8,7 @@ This Worker extends the `Code-Hex/MuseKnock` SQLite Durable Object baseline with
 | --- | --- | --- | --- |
 | `GET /health` | Public liveness | None | `{ ok: true, service: "multica-muse-bridge" }` |
 | `POST /mcp/multica` | Muse Custom Connector | `MCP_MUSE_TO_MULTICA_TOKEN` | 7 allowlisted tools (`list_issues`, `get_issue`, `list_unread_inbox`, `list_workspace_catalog`, `check_execution_readiness`, `create_issue`, `add_issue_comment`) |
-| `POST /mcp/muse` | Multica Workspace MCP (`Mika` & `Lead` only) | `MCP_MULTICA_TO_MUSE_TOKEN` | 3 allowlisted tools (`notify_muse_sidechat`, `check_muse_bridge_health`, `get_muse_delivery_status`) |
+| `POST /mcp/muse` | Multica Workspace MCP (`Mika`, `Lead`, and `Runner` for daily digest only) | `MCP_MULTICA_TO_MUSE_TOKEN` | 3 allowlisted tools (`notify_muse_sidechat`, `check_muse_bridge_health`, `get_muse_delivery_status`) |
 | `GET/POST /admin/*` | Human operator only | `ADMIN_RECOVERY_TOKEN` | `/admin/status`, `/admin/breaker/rearm`, `/admin/setup-link`, `/admin/settings-link` |
 | `POST /mcp` | Legacy MuseKnock admin/read/recovery | `MCP_ADMIN_TOKEN` / `MCP_TOKEN` / `MCP_RECOVERY_TOKEN` | Upstream MuseKnock management tools |
 
@@ -61,7 +61,7 @@ This Worker extends the `Code-Hex/MuseKnock` SQLite Durable Object baseline with
 
 5. **Connect Multica → Muse (`/mcp/muse`)**:
    - Register a Workspace MCP Server (`write-only` secret) pointing to `https://<worker-url>/mcp/muse` with Bearer token `MCP_MULTICA_TO_MUSE_TOKEN`.
-   - Authorize **only** `Mika` and `Lead` (never `Engineer` or `Reviewer`).
+   - Authorize **only** `Mika`, `Lead`, and `Runner` (daily digest only; never `Engineer` or `Reviewer`).
 
 6. **Manual Circuit Breaker Recovery (Human Only)**:
    - With the default `windowSeconds: 86400`, a tripped circuit breaker (`maxAttemptsPerSource: 50` for `multica` or global `maxAttempts: 100`) automatically resets 24 hours after the first attempt in the window.
