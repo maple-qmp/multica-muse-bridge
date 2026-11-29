@@ -6,7 +6,7 @@
   "compatibility_date": "2026-11-19",
   "vars": {
     "MULTICA_API_BASE_URL": "https://api.multica.ai",
-    "CIRCUIT_BREAKER": "{\"enabled\":true,\"maxAttempts\":100,\"maxAttemptsPerSource\":50,\"suppressReturns\":true}"
+    "CIRCUIT_BREAKER": "{\"enabled\":true,\"maxAttempts\":100,\"maxAttemptsPerSource\":50,\"windowSeconds\":86400,\"suppressReturns\":true}"
   },
   "durable_objects": {
     "bindings": [{ "name": "INBOX", "class_name": "Inbox" }]
