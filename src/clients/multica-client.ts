@@ -105,12 +105,16 @@ interface RawInboxItem {
 interface RawProject {
   id: string
   title?: string
+  name?: string
   description?: string | null
   status?: string
   priority?: string
   issue_count?: number
   done_count?: number
+  archived_at?: string | null
 }
+
+type RawProjectsResponse = RawProject[] | { projects?: RawProject[] }
 
 interface RawAgent {
   id: string
@@ -508,20 +512,28 @@ export class MulticaClient {
 
   async listWorkspaceCatalog() {
     const [projectsRaw, agentsRaw, squadsRaw] = await Promise.all([
-      this.request<RawProject[]>('GET', '/api/projects'),
+      this.request<RawProjectsResponse>('GET', '/api/projects'),
       this.request<RawAgent[]>('GET', '/api/agents'),
       this.request<RawSquad[]>('GET', '/api/squads'),
     ])
 
-    const projects = (Array.isArray(projectsRaw) ? projectsRaw : []).map((p) => ({
-      id: p.id,
-      title: safeClean(p.title, 160),
-      description: p.description ? safeClean(p.description, 200) : null,
-      status: p.status ?? 'unknown',
-      priority: p.priority ?? 'none',
-      issue_count: p.issue_count ?? 0,
-      done_count: p.done_count ?? 0,
-    }))
+    const projectList = Array.isArray(projectsRaw)
+      ? projectsRaw
+      : projectsRaw && typeof projectsRaw === 'object' && Array.isArray(projectsRaw.projects)
+        ? projectsRaw.projects
+        : []
+
+    const projects = projectList
+      .filter((p) => !p.archived_at)
+      .map((p) => ({
+        id: p.id,
+        title: safeClean(p.title, 160) || safeClean(p.name, 160),
+        description: p.description ? safeClean(p.description, 200) : null,
+        status: p.status ?? 'unknown',
+        priority: p.priority ?? 'none',
+        issue_count: p.issue_count ?? 0,
+        done_count: p.done_count ?? 0,
+      }))
 
     const agents = (Array.isArray(agentsRaw) ? agentsRaw : [])
       .filter((a) => !a.archived_at)

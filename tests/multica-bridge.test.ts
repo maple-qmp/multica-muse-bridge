@@ -620,7 +620,9 @@ test('/mcp/multica exposes exact allowlisted tools and serves read tools accurat
   assertRecord(catalog)
   const catalogJson = JSON.stringify(catalog)
   assert.doesNotMatch(catalogJson, /SECRET_PROMPT|SECRET_SYS_PROMPT|SECRET_MCP|SECRET_KEY|Archived Bot/)
-  assert.equal((catalog.projects as unknown[]).length, 1)
+  const catalogProjects = catalog.projects as Array<Record<string, unknown>>
+  assert.equal(catalogProjects.length, 1)
+  assert.equal(catalogProjects[0].title, 'Personal Website')
   assert.equal((catalog.agents as unknown[]).length, 4)
   assert.equal((catalog.squads as unknown[]).length, 1)
 })
@@ -1311,5 +1313,82 @@ test('review regressions: PR object/array/malformed shapes, stale heartbeat read
   })
   assert.notEqual(secondAttempt.isError, true)
   assert.equal(retryFixture.createdIssues, 1)
+})
+
+test('list_workspace_catalog prefers project title, falls back to name, filters archived, and handles wrapped projects', async (t) => {
+  const makeCatalogWorker = async (projectsResponse: unknown) => {
+    const worker = await startConfiguredWorker((req) => {
+      const { pathname } = new URL(req.url)
+      if (pathname === '/api/projects') return Response.json(projectsResponse)
+      if (pathname === '/api/agents' || pathname === '/api/squads') return Response.json([])
+      return new Response(null, { status: 404 })
+    }, DEFAULT_BRIDGE_ENV)
+    t.after(() => worker.close())
+    const client = await connect(
+      new URL('/mcp/multica', worker.url),
+      DEFAULT_BRIDGE_ENV.MCP_MUSE_TO_MULTICA_TOKEN,
+    )
+    t.after(() => client.close())
+    const res = (await client.callTool({ name: 'list_workspace_catalog', arguments: {} }))
+      .structuredContent
+    assertRecord(res)
+    return res.projects as Array<Record<string, unknown>>
+  }
+
+  const projects = await makeCatalogWorker([
+    {
+      id: '22222222-1111-4111-8111-111111111111',
+      title: 'Multica\u202E-Muse Bridge',
+      status: 'in_progress',
+      priority: 'high',
+      issue_count: 5,
+      done_count: 1,
+      archived_at: null,
+    },
+    {
+      id: '22222222-1111-4111-8111-222222222222',
+      title: 'Canonical Title',
+      name: 'Legacy Name',
+      status: 'in_progress',
+    },
+    {
+      id: '22222222-1111-4111-8111-333333333333',
+      name: 'Name Only Fallback',
+      status: 'todo',
+    },
+    {
+      id: '22222222-1111-4111-8111-444444444444',
+      title: '  \u200B\u202E  ',
+      name: 'Whitespace Title Fallback',
+      status: 'todo',
+    },
+    {
+      id: '22222222-1111-4111-8111-555555555555',
+      title: 'Archived Project',
+      archived_at: '2026-11-28T00:00:00Z',
+    },
+  ])
+
+  assert.deepEqual(
+    projects.map((p) => ({ id: p.id, title: p.title })),
+    [
+      { id: '22222222-1111-4111-8111-111111111111', title: 'Multica-Muse Bridge' },
+      { id: '22222222-1111-4111-8111-222222222222', title: 'Canonical Title' },
+      { id: '22222222-1111-4111-8111-333333333333', title: 'Name Only Fallback' },
+      { id: '22222222-1111-4111-8111-444444444444', title: 'Whitespace Title Fallback' },
+    ],
+  )
+
+  const wrappedProjects = await makeCatalogWorker({
+    projects: [
+      {
+        id: '22222222-1111-4111-8111-666666666666',
+        title: 'Wrapped Project',
+        status: 'in_progress',
+      },
+    ],
+  })
+  assert.equal(wrappedProjects.length, 1)
+  assert.equal(wrappedProjects[0].title, 'Wrapped Project')
 })
 
