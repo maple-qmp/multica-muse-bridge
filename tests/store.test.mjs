@@ -20,11 +20,34 @@ before(async () => {
             args[0] = this.queue.getSideChat(args[0])
             if (!args[0]) return Response.json(null)
           }
-          const target = ["age", "reopen"].includes(method) ? this : this.queue
+          const target = ["age", "reopen", "simulateLegacyBreaker"].includes(method) ? this : this.queue
           return Response.json(target[method](...args) ?? null)
         }
         reopen(route = "device-a", config) {
           this.queue = new DeliveryQueue(this.ctx.storage, route, createCircuitBreaker(this.ctx.storage, config))
+        }
+        simulateLegacyBreaker(remaining = 98, multicaAttempts = 2) {
+          this.ctx.storage.sql.exec("DROP TABLE IF EXISTS delivery_breaker")
+          this.ctx.storage.sql.exec("DROP TABLE IF EXISTS delivery_breaker_sources")
+          this.ctx.storage.sql.exec(\`
+            CREATE TABLE delivery_breaker (
+              singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+              generation INTEGER NOT NULL, maxAttempts INTEGER NOT NULL, remaining INTEGER NOT NULL,
+              openedAt INTEGER, suppressed INTEGER NOT NULL, lastAttempt TEXT, maxAttemptsPerSource INTEGER NOT NULL
+            )
+          \`)
+          this.ctx.storage.sql.exec(
+            \`INSERT INTO delivery_breaker (singleton, generation, maxAttempts, remaining, openedAt, suppressed, lastAttempt, maxAttemptsPerSource)
+             VALUES (1, 1, 100, ?, NULL, 0, 'legacy-attempt', 50)\`,
+            remaining,
+          )
+          this.ctx.storage.sql.exec(
+            "CREATE TABLE delivery_breaker_sources (source TEXT PRIMARY KEY, attempts INTEGER NOT NULL)"
+          )
+          this.ctx.storage.sql.exec(
+            "INSERT INTO delivery_breaker_sources (source, attempts) VALUES ('multica', ?)",
+            multicaAttempts,
+          )
         }
         age(milliseconds) {
           this.ctx.storage.sql.exec(
@@ -34,6 +57,15 @@ before(async () => {
           this.ctx.storage.sql.exec("UPDATE delivery_retries SET retryAt = retryAt - ?", milliseconds)
           this.ctx.storage.sql.exec("UPDATE lease_snapshots SET retryAt = retryAt - ?", milliseconds)
           this.ctx.storage.sql.exec("UPDATE authorizations SET startedAt = startedAt - ?", milliseconds)
+          const hasBreaker = this.ctx.storage.sql.exec(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delivery_breaker'"
+          ).toArray().length > 0
+          if (hasBreaker) {
+            this.ctx.storage.sql.exec(
+              "UPDATE delivery_breaker SET windowStartedAt = windowStartedAt - ?, openedAt = openedAt - ?",
+              milliseconds, milliseconds
+            )
+          }
           const hold = this.ctx.storage.kv.get("invalid-breaker-since")
           if (hold !== undefined) this.ctx.storage.kv.put("invalid-breaker-since", hold - milliseconds)
         }
@@ -628,4 +660,149 @@ test('grouped provider callbacks share one delivery attempt through restart and 
   assert.equal(next.state, 'queued')
   assert.equal(next.duplicate, false)
   assert.notEqual(next.id, receipt.id)
+})
+
+test('windowed circuit breaker resets automatically after windowSeconds, honors in-flight sends, and allows manual rearm', async () => {
+  const call = await registeredInbox('windowed-breaker')
+  await call('reopen', 'device-a', '{"maxAttempts":3,"maxAttemptsPerSource":2,"windowSeconds":86400}')
+
+  // Idle reads do not start the window or bump generation
+  const initial = await call('breakerStatus')
+  assert.equal(initial.state, 'closed')
+  assert.equal(initial.generation, 1)
+  assert.equal(initial.remaining, 3)
+  assert.equal(initial.windowSeconds, 86400)
+  assert.equal(initial.windowStartedAt, null)
+  assert.equal(initial.windowResetAt, null)
+  await call('age', 2 * 86_400_000)
+  assert.equal((await call('breakerStatus')).generation, 1)
+
+  // First attempt stamps windowStartedAt and decrements budget
+  const e1 = await call('enqueue', event('w1', 'multica', 'digest'))
+  const c1 = await call('claim')
+  assert.equal(c1.id, e1.id)
+  await call('finish', e1.id, c1.attempt, 'sent')
+  const afterFirst = await call('breakerStatus')
+  assert.equal(afterFirst.remaining, 2)
+  assert.deepEqual(afterFirst.sourceAttempts, { multica: 1 })
+  assert.equal(typeof afterFirst.windowStartedAt, 'number')
+  assert.equal(afterFirst.windowResetAt, afterFirst.windowStartedAt + 86400 * 1000)
+
+  // Second multica attempt hits maxAttemptsPerSource=2 (source_open)
+  const e2 = await call('enqueue', event('w2', 'multica', 'needs_signoff'))
+  const c2 = await call('claim')
+  assert.equal(c2.id, e2.id)
+  await call('finish', e2.id, c2.attempt, 'sent')
+  assert.equal((await call('enqueue', event('w3', 'multica', 'digest'))).state, 'suppressed')
+  assert.equal((await call('status', (await call('enqueue', event('w3b', 'multica', 'digest'))).id)).reason, 'source_open')
+
+  // Another source can still consume the last global attempt -> circuit_open
+  const g1 = await call('enqueue', event('g1', 'github', 'push'))
+  const gc = await call('claim')
+  assert.equal(gc.id, g1.id)
+  await call('finish', g1.id, gc.attempt, 'sent')
+  assert.equal((await call('breakerStatus')).state, 'open')
+  assert.equal((await call('enqueue', event('g2', 'github', 'push'))).state, 'suppressed')
+
+  // Before window expiry, breaker remains open
+  await call('age', 86_390_000)
+  assert.equal((await call('breakerStatus')).state, 'open')
+  assert.equal((await call('enqueue', event('before-reset', 'multica', 'digest'))).state, 'suppressed')
+
+  // After window expiry, breaker auto-resets cleanly and applies any updated config
+  await call('reopen', 'device-a', '{"maxAttempts":6,"maxAttemptsPerSource":3,"windowSeconds":86400}')
+  assert.equal((await call('breakerStatus')).state, 'open')
+  await call('age', 11_000)
+  const resetStatus = await call('breakerStatus')
+  assert.equal(resetStatus.state, 'closed')
+  assert.equal(resetStatus.generation, 2)
+  assert.equal(resetStatus.remaining, 6)
+  assert.equal(resetStatus.maxAttempts, 6)
+  assert.equal(resetStatus.maxAttemptsPerSource, 3)
+  assert.equal(resetStatus.windowStartedAt, null)
+  assert.equal(resetStatus.windowResetAt, null)
+  assert.deepEqual(resetStatus.sourceAttempts, {})
+
+  // Stale generation rearm fails after auto-rollover
+  assert.equal((await call('rearmBreaker', 1)).ok, false)
+
+  // New events deliver normally in generation 2
+  const postReset = await call('enqueue', event('w4', 'multica', 'digest'))
+  assert.equal(postReset.state, 'queued')
+  const postClaim = await call('claim')
+  assert.equal(postClaim.id, postReset.id)
+  await call('finish', postReset.id, postClaim.attempt, 'sent')
+
+  // Manual rearm still works immediately before window expiry when tripped
+  await call('reopen', 'device-a', '{"maxAttempts":2,"maxAttemptsPerSource":1,"windowSeconds":86400}')
+  assert.equal((await call('rearmBreaker', 2)).ok, false) // not tripped yet
+  for (const key of ['trip-2', 'trip-3']) {
+    const e = await call('enqueue', event(key, 'multica', 'digest'))
+    const c = await call('claim')
+    await call('finish', e.id, c.attempt, 'sent')
+  }
+  assert.equal((await call('enqueue', event('blocked-now', 'multica', 'digest'))).state, 'suppressed')
+  const manualRearm = await call('rearmBreaker', 2)
+  assert.equal(manualRearm.ok, true)
+  assert.equal(manualRearm.status.generation, 3)
+  assert.equal(manualRearm.status.remaining, 2)
+  assert.equal(manualRearm.status.maxAttemptsPerSource, 1)
+  assert.equal(manualRearm.status.windowStartedAt, null)
+  assert.deepEqual(manualRearm.status.sourceAttempts, {})
+  assert.equal((await call('enqueue', event('after-manual-rearm', 'multica', 'digest'))).state, 'queued')
+})
+
+test('windowed circuit breaker defers rollover while an attempt is in flight', async () => {
+  const call = await registeredInbox('windowed-inflight')
+  await call('reopen', 'device-a', '{"maxAttempts":4,"maxAttemptsPerSource":2,"windowSeconds":60}')
+
+  const inflight = await call('enqueue', event('w-inflight', 'multica', 'digest'))
+  const inflightClaim = await call('claim')
+  assert.equal(inflightClaim.id, inflight.id)
+
+  // Age past 60s window while still < 120s deliveryTimeout so event remains 'sending'
+  await call('age', 61_000)
+  const whileSending = await call('breakerStatus')
+  assert.equal(whileSending.generation, 1)
+  assert.equal(whileSending.remaining, 3)
+
+  // Completing the in-flight send allows rollover on the next check
+  await call('finish', inflight.id, inflightClaim.attempt, 'sent')
+  const afterSending = await call('breakerStatus')
+  assert.equal(afterSending.generation, 2)
+  assert.equal(afterSending.remaining, 4)
+  assert.deepEqual(afterSending.sourceAttempts, {})
+})
+
+test('upgrading a legacy cumulative delivery_breaker table adopts windowSeconds safely and rejects invalid values', async () => {
+  const call = await registeredInbox('legacy-upgrade-breaker')
+  await call('simulateLegacyBreaker', 98, 2)
+  await call('reopen', 'device-a', '{"maxAttempts":100,"maxAttemptsPerSource":50,"windowSeconds":86400}')
+
+  const migrated = await call('breakerStatus')
+  assert.equal(migrated.state, 'closed')
+  assert.equal(migrated.generation, 1)
+  assert.equal(migrated.remaining, 98)
+  assert.deepEqual(migrated.sourceAttempts, { multica: 2 })
+  assert.equal(migrated.windowSeconds, 86400)
+  assert.equal(typeof migrated.windowStartedAt, 'number')
+
+  // After 24h elapse, legacy usage resets automatically without manual rearm
+  await call('age', 86_400_000)
+  const recovered = await call('breakerStatus')
+  assert.equal(recovered.generation, 2)
+  assert.equal(recovered.remaining, 100)
+  assert.deepEqual(recovered.sourceAttempts, {})
+  assert.equal(recovered.windowStartedAt, null)
+
+  // Invalid windowSeconds values fail closed
+  for (const raw of [
+    '{"windowSeconds":0}',
+    '{"windowSeconds":-1}',
+    '{"windowSeconds":1.5}',
+    '{"windowSeconds":99999999}',
+  ]) {
+    await call('reopen', 'device-a', raw)
+    assert.deepEqual(await call('breakerStatus'), { state: 'invalid' })
+  }
 })

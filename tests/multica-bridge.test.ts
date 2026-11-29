@@ -19,6 +19,7 @@ const DEFAULT_BRIDGE_ENV = {
     enabled: true,
     maxAttempts: 100,
     maxAttemptsPerSource: 50,
+    windowSeconds: 86400,
     suppressReturns: true,
   }),
 }
@@ -1390,5 +1391,154 @@ test('list_workspace_catalog prefers project title, falls back to name, filters 
   })
   assert.equal(wrappedProjects.length, 1)
   assert.equal(wrappedProjects[0].title, 'Wrapped Project')
+})
+
+test('/mcp/muse windowed circuit breaker exposes window metadata, auto-recovers after window expiry, and supports manual rearm', async (t) => {
+  const fixture = makeMulticaFixture()
+  const worker = await startConfiguredWorker(fixture.handler, {
+    ...DEFAULT_BRIDGE_ENV,
+    CIRCUIT_BREAKER: JSON.stringify({
+      enabled: true,
+      maxAttempts: 2,
+      maxAttemptsPerSource: 1,
+      windowSeconds: 1,
+      suppressReturns: true,
+    }),
+  })
+  t.after(() => worker.close())
+
+  const muse = await connect(
+    new URL('/mcp/muse', worker.url),
+    DEFAULT_BRIDGE_ENV.MCP_MULTICA_TO_MUSE_TOKEN,
+  )
+  t.after(() => muse.close())
+
+  // First notification delivers and consumes source budget (1/1)
+  const first = (
+    await muse.callTool({
+      name: 'notify_muse_sidechat',
+      arguments: {
+        event_type: 'digest',
+        issue_key: 'POLA-20',
+        issue_id: ISSUE_UUID,
+        title: 'Windowed test #1',
+        summary: 'First notification in window 1',
+        action_needed: 'FYI only',
+        no_callback_required: true,
+      },
+    })
+  ).structuredContent
+  assertRecord(first)
+  assert.equal(first.status, 'queued')
+
+  await waitForAssertion(async () => {
+    const status = (
+      await muse.callTool({
+        name: 'get_muse_delivery_status',
+        arguments: { delivery_id: first.delivery_id },
+      })
+    ).structuredContent
+    assertRecord(status)
+    assert.notEqual(status.state, 'queued')
+  })
+
+  // Before 1s window expires, source is exhausted and health reports window metadata
+  const blocked = (
+    await muse.callTool({
+      name: 'notify_muse_sidechat',
+      arguments: {
+        event_type: 'digest',
+        issue_key: 'POLA-20',
+        issue_id: ISSUE_UUID,
+        title: 'Windowed test #2 (blocked)',
+        summary: 'Second notification before window expires',
+        action_needed: 'FYI only',
+        no_callback_required: true,
+      },
+    })
+  ).structuredContent
+  assertRecord(blocked)
+  assert.equal(blocked.status, 'breaker_open')
+
+  const openHealth = (await muse.callTool({ name: 'check_muse_bridge_health', arguments: {} }))
+    .structuredContent
+  assertRecord(openHealth)
+  assert.equal(openHealth.breaker_state, 'open')
+  assert.equal(openHealth.breaker_window_seconds, 1)
+  assert.equal(openHealth.breaker_multica_attempts, 1)
+  assert.equal(openHealth.breaker_multica_limit, 1)
+  assert.equal(typeof openHealth.breaker_window_reset_at, 'string')
+  assert.ok((openHealth.warnings as string[]).some((w) => /auto-resets at/i.test(w)))
+
+  // After the 1-second window expires, health and /admin/status automatically recover
+  await new Promise((r) => setTimeout(r, 1150))
+  const recoveredHealth = (
+    await muse.callTool({ name: 'check_muse_bridge_health', arguments: {} })
+  ).structuredContent
+  assertRecord(recoveredHealth)
+  assert.equal(recoveredHealth.breaker_state, 'closed')
+  assert.equal(recoveredHealth.breaker_generation, 2)
+  assert.equal(recoveredHealth.breaker_remaining, 2)
+  assert.equal(recoveredHealth.breaker_multica_attempts, 0)
+  assert.equal(recoveredHealth.breaker_window_reset_at, null)
+
+  const adminStatusRes = await fetch(new URL('/admin/status', worker.url), {
+    headers: { Authorization: `Bearer ${DEFAULT_BRIDGE_ENV.ADMIN_RECOVERY_TOKEN}` },
+  })
+  assert.equal(adminStatusRes.status, 200)
+  const adminStatus = (await adminStatusRes.json()) as {
+    breaker: { generation: number; remaining: number; windowSeconds: number; sourceAttempts: Record<string, number> }
+  }
+  assert.equal(adminStatus.breaker.generation, 2)
+  assert.equal(adminStatus.breaker.remaining, 2)
+  assert.equal(adminStatus.breaker.windowSeconds, 1)
+  assert.deepEqual(adminStatus.breaker.sourceAttempts, {})
+
+  // A new notification in generation 2 succeeds and can also be manually rearmed before expiry
+  const second = (
+    await muse.callTool({
+      name: 'notify_muse_sidechat',
+      arguments: {
+        event_type: 'digest',
+        issue_key: 'POLA-20',
+        issue_id: ISSUE_UUID,
+        title: 'Windowed test #3 (after reset)',
+        summary: 'Notification in fresh window 2',
+        action_needed: 'FYI only',
+        no_callback_required: true,
+      },
+    })
+  ).structuredContent
+  assertRecord(second)
+  assert.equal(second.status, 'queued')
+
+  await waitForAssertion(async () => {
+    const status = (
+      await muse.callTool({
+        name: 'get_muse_delivery_status',
+        arguments: { delivery_id: second.delivery_id },
+      })
+    ).structuredContent
+    assertRecord(status)
+    assert.notEqual(status.state, 'queued')
+  })
+
+  const rearmRes = await fetch(new URL('/admin/breaker/rearm', worker.url), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${DEFAULT_BRIDGE_ENV.ADMIN_RECOVERY_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ expected_generation: 2 }),
+  })
+  assert.equal(rearmRes.status, 200)
+  const rearmed = (await rearmRes.json()) as {
+    ok: boolean
+    status: { generation: number; remaining: number; state: string }
+  }
+  assert.equal(rearmed.ok, true)
+  assert.equal(rearmed.status.generation, 3)
+  assert.equal(rearmed.status.remaining, 2)
+  assert.equal(rearmed.status.state, 'closed')
 })
 

@@ -675,14 +675,27 @@ export class Inbox extends DurableObject<MuseBindings> {
       breaker.state === 'closed' &&
       (breaker.sourceAttempts.multica ?? 0) >= breaker.maxAttemptsPerSource
 
+    const resetAtIso =
+      'windowResetAt' in breaker && breaker.windowResetAt !== null
+        ? new Date(breaker.windowResetAt).toISOString()
+        : null
+
     if (breaker.state === 'disabled') {
       warnings.push('Circuit breaker (CIRCUIT_BREAKER) is disabled; enable it before production use.')
     } else if (breaker.state === 'invalid') {
       warnings.push('Circuit breaker (CIRCUIT_BREAKER) configuration is invalid.')
     } else if (breaker.state === 'open') {
-      warnings.push('Circuit breaker is open; manual /admin/breaker/rearm is required.')
+      warnings.push(
+        resetAtIso
+          ? `Circuit breaker is open; auto-resets at ${resetAtIso} (or call /admin/breaker/rearm for immediate recovery).`
+          : 'Circuit breaker is open; manual /admin/breaker/rearm is required.',
+      )
     } else if (multicaSourceOpen) {
-      warnings.push('Multica source circuit breaker budget exhausted; manual /admin/breaker/rearm is required.')
+      warnings.push(
+        resetAtIso
+          ? `Multica source circuit breaker budget exhausted; auto-resets at ${resetAtIso} (or call /admin/breaker/rearm for immediate recovery).`
+          : 'Multica source circuit breaker budget exhausted; manual /admin/breaker/rearm is required.',
+      )
     }
 
     return {
@@ -693,6 +706,12 @@ export class Inbox extends DurableObject<MuseBindings> {
       breaker_state: multicaSourceOpen ? ('open' as const) : breaker.state,
       breaker_remaining: 'remaining' in breaker ? breaker.remaining : null,
       breaker_generation: 'generation' in breaker ? breaker.generation : null,
+      breaker_window_seconds: 'windowSeconds' in breaker ? breaker.windowSeconds : null,
+      breaker_window_reset_at: resetAtIso,
+      breaker_multica_attempts:
+        'sourceAttempts' in breaker ? (breaker.sourceAttempts.multica ?? 0) : null,
+      breaker_multica_limit:
+        'maxAttemptsPerSource' in breaker ? breaker.maxAttemptsPerSource : null,
       recent_1m_count: metrics.recent1mCount,
       ingress_limit_per_minute: metrics.ingressLimitPerMinute,
       last_delivery_at: metrics.lastDeliveryAt,

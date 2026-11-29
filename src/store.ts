@@ -58,20 +58,20 @@ export class DeliveryQueue {
   ) {
     this.sql = storage.sql
     this.holdSince = storage.transactionSync(() => {
+      const now = Date.now()
       this.initialize()
-      this.breaker?.initialize()
+      this.breaker?.initialize(now)
       const key = 'invalid-breaker-since'
       const since = storage.kv.get<number>(key)
       if (this.breaker?.invalid) {
         if (since !== undefined) return since
-        const now = Date.now()
         storage.kv.put(key, now)
         return now
       }
       if (since !== undefined) {
         this.sql.exec(
           "UPDATE events SET heldMs = heldMs + ? WHERE state = 'queued' AND createdAt + heldMs > ?",
-          Math.max(0, Date.now() - since),
+          Math.max(0, now - since),
           since - pendingLifetime,
         )
         storage.kv.delete(key)
@@ -290,7 +290,7 @@ export class DeliveryQueue {
           id, event.source, event.messageId, now - historyLifetime,
         )
       }
-      this.breaker?.screenQueued(id, event.source, event.parentId)
+      this.breaker?.screenQueued(id, event.source, event.parentId, now)
       this.suppressBlocked(event.source)
       const { state } = this.sql
         .exec<{ state: State }>('SELECT state FROM events WHERE id = ?', id)
@@ -431,7 +431,7 @@ export class DeliveryQueue {
         id,
       )
       if (state === 'queued') {
-        this.breaker?.screenQueued(id, current.source)
+        this.breaker?.screenQueued(id, current.source, undefined, now)
         this.sql.exec(
           `INSERT OR REPLACE INTO delivery_retries (destination, vmId, sessionId, retryAt)
            SELECT destination, vmId, sessionId, ? FROM events WHERE id = ? AND state = 'queued'`,
@@ -458,15 +458,24 @@ export class DeliveryQueue {
     return reason ? { ...status, reason } : status
   }
 
+  private currentBreakerStatus(now: number): BreakerStatus {
+    return this.breaker?.status(now) ?? { state: 'disabled' }
+  }
+
   breakerStatus(): BreakerStatus {
-    return this.breaker?.status() ?? { state: 'disabled' }
+    return this.storage.transactionSync(() => {
+      const now = Date.now()
+      this.prune(now)
+      return this.currentBreakerStatus(now)
+    })
   }
 
   rearmBreaker(expectedGeneration: number) {
     return this.storage.transactionSync(() => {
-      this.prune(Date.now())
-      const ok = this.breaker?.rearm(expectedGeneration) ?? false
-      return { ok, status: this.breakerStatus() }
+      const now = Date.now()
+      this.prune(now)
+      const ok = this.breaker?.rearm(expectedGeneration, now) ?? false
+      return { ok, status: this.currentBreakerStatus(now) }
     })
   }
 

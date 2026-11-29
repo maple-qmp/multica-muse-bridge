@@ -18,9 +18,9 @@ This Worker extends the `Code-Hex/MuseKnock` SQLite Durable Object baseline with
 
 - Uses a single **SQLite-backed Durable Object** (`Inbox`) within the Cloudflare Workers Free Plan (100k requests/day, 30s DO CPU limit).
 - The `*/5 * * * *` polling Cron is **intentionally disabled** in `wrangler.jsonc` (Bluesky/Discord polling no longer runs in production, avoiding 288 daily DO wakeups; DO alarm delivery for `/mcp/muse` and inbound webhooks is unaffected).
-- `wrangler.jsonc` enables `CIRCUIT_BREAKER` by default (`maxAttempts: 100`, `maxAttemptsPerSource: 50`, `suppressReturns: true`).
-  - **Cumulative attempt budget (no sliding-window reset):** `maxAttempts` (global) and `maxAttemptsPerSource` (e.g. `source: "multica"`) count **cumulative delivery attempts**, not a rolling time window — every delivery attempt decrements the budget regardless of whether it succeeds, retries, or fails.
-  - **Choose the default budget before first deploy:** Changing `CIRCUIT_BREAKER` in `wrangler.jsonc` **does not** automatically update the persisted budget in an already-initialized Durable Object (`delivery_breaker` initializes with `INSERT ... ON CONFLICT DO NOTHING`). New limits only take effect after the current budget is exhausted and a human operator calls `POST /admin/breaker/rearm` with the current `expected_generation`.
+- `wrangler.jsonc` enables `CIRCUIT_BREAKER` by default with a **24-hour rolling quota** (`maxAttempts: 100`, `maxAttemptsPerSource: 50`, `windowSeconds: 86400`, `suppressReturns: true`).
+  - **Windowed attempt budget:** When `windowSeconds` is configured, the window starts lazily on the first delivery attempt (`windowStartedAt`) and resets automatically once `windowSeconds` have elapsed (with no in-flight `'sending'` delivery), incrementing `generation` and clearing per-source counts. Every delivery attempt within the window decrements the budget regardless of whether it succeeds, retries, or fails, preserving loop protection while supporting long-running daily digests and notifications. Omitting `windowSeconds` retains legacy cumulative mode (manual `rearm` only).
+  - **Existing DO upgrade & config changes:** On deploy with `windowSeconds` added, an existing Durable Object automatically migrates `delivery_breaker` columns and adopts the configured window without requiring manual `rearm` (starting the window timer if budget was already partially or fully used). Changes to `maxAttempts`, `maxAttemptsPerSource`, or an already-configured `windowSeconds` take effect on the next automatic window rollover or manual `POST /admin/breaker/rearm` (with matching `expected_generation`).
 
 ## Deployment Steps (Phase 2)
 
@@ -64,8 +64,8 @@ This Worker extends the `Code-Hex/MuseKnock` SQLite Durable Object baseline with
    - Authorize **only** `Mika` and `Lead` (never `Engineer` or `Reviewer`).
 
 6. **Manual Circuit Breaker Recovery (Human Only)**:
-   - Because `CIRCUIT_BREAKER` tracks **cumulative delivery attempts** (every successful, retried, or failed attempt consumes budget with no automatic time-window reset), deliveries will stop once either `maxAttemptsPerSource` (default `50` for `multica`) or global `maxAttempts` (default `100`) is reached until manually rearmed.
-   - Updating `CIRCUIT_BREAKER` in `wrangler.jsonc` **will not** change the active limits in an already-initialized Durable Object (`delivery_breaker` uses `INSERT ... ON CONFLICT DO NOTHING` on startup). Updated limits are applied only after the current budget is exhausted and you run `POST /admin/breaker/rearm` with the matching `expected_generation` (so decide on an appropriate default budget before your first deployment).
+   - With the default `windowSeconds: 86400`, a tripped circuit breaker (`maxAttemptsPerSource: 50` for `multica` or global `maxAttempts: 100`) automatically resets 24 hours after the first attempt in the window.
+   - If you want to recover immediately without waiting for the 24-hour window to expire (or if `windowSeconds` is omitted for cumulative mode), inspect `generation` via `/admin/status` and run `POST /admin/breaker/rearm` with the matching `expected_generation` (which also applies any updated `CIRCUIT_BREAKER` limits right away).
    ```sh
    # 1. Inspect current generation
    curl "https://<worker-url>/admin/status" \

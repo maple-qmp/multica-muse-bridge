@@ -1,10 +1,13 @@
 import { z } from 'zod'
 
+export const MAX_WINDOW_SECONDS = 366 * 24 * 60 * 60
+
 const settings = z
   .strictObject({
     enabled: z.boolean().default(true),
     maxAttempts: z.int().positive().default(100),
     maxAttemptsPerSource: z.int().positive().optional(),
+    windowSeconds: z.int().positive().max(MAX_WINDOW_SECONDS).optional(),
     suppressReturns: z.boolean().default(true),
   })
   .refine((v) => v.maxAttemptsPerSource === undefined || v.maxAttemptsPerSource <= v.maxAttempts)
@@ -21,6 +24,8 @@ type Budget = {
   remaining: number
   openedAt: number | null
   suppressed: number
+  windowSeconds: number | null
+  windowStartedAt: number | null
 }
 export type BreakerStatus =
   | { state: 'disabled' | 'invalid' }
@@ -28,6 +33,7 @@ export type BreakerStatus =
       state: 'open' | 'closed'
       suppressReturns: boolean
       sourceAttempts: Record<string, number>
+      windowResetAt: number | null
     })
 export type SuppressionReason = 'circuit_open' | 'source_open' | 'loop_return'
 
@@ -54,13 +60,14 @@ export class CircuitBreaker {
     return this.config === null
   }
 
-  initialize() {
+  initialize(now = Date.now()) {
     if (!this.config) return
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS delivery_breaker (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         generation INTEGER NOT NULL, maxAttempts INTEGER NOT NULL, remaining INTEGER NOT NULL,
-        openedAt INTEGER, suppressed INTEGER NOT NULL, lastAttempt TEXT, maxAttemptsPerSource INTEGER NOT NULL
+        openedAt INTEGER, suppressed INTEGER NOT NULL, lastAttempt TEXT, maxAttemptsPerSource INTEGER NOT NULL,
+        windowSeconds INTEGER, windowStartedAt INTEGER
       );
       CREATE TABLE IF NOT EXISTS delivery_breaker_sources (
         source TEXT PRIMARY KEY, attempts INTEGER NOT NULL
@@ -68,13 +75,41 @@ export class CircuitBreaker {
       CREATE VIEW IF NOT EXISTS exhausted_breaker_sources AS
       SELECT source FROM delivery_breaker_sources, delivery_breaker WHERE attempts >= maxAttemptsPerSource
     `)
+    const columns = new Set(
+      this.sql
+        .exec<{ name: string }>('PRAGMA table_info(delivery_breaker)')
+        .toArray()
+        .map((c) => c.name),
+    )
+    if (!columns.has('windowSeconds')) {
+      this.sql.exec('ALTER TABLE delivery_breaker ADD COLUMN windowSeconds INTEGER')
+    }
+    if (!columns.has('windowStartedAt')) {
+      this.sql.exec('ALTER TABLE delivery_breaker ADD COLUMN windowStartedAt INTEGER')
+    }
     this.sql.exec(
-      `INSERT INTO delivery_breaker (singleton, generation, maxAttempts, remaining, suppressed, maxAttemptsPerSource)
-       VALUES (1, 1, ?, ?, 0, ?) ON CONFLICT DO NOTHING`,
+      `INSERT INTO delivery_breaker (singleton, generation, maxAttempts, remaining, suppressed, maxAttemptsPerSource, windowSeconds, windowStartedAt)
+       VALUES (1, 1, ?, ?, 0, ?, ?, NULL) ON CONFLICT DO NOTHING`,
       this.config.maxAttempts,
       this.config.maxAttempts,
       sourceLimit(this.config),
+      this.config.windowSeconds ?? null,
     )
+    // Upgrade legacy cumulative rows seamlessly when a time window is configured.
+    if (this.config.windowSeconds !== undefined) {
+      this.sql.exec(
+        `UPDATE delivery_breaker
+         SET windowSeconds = ?,
+             windowStartedAt = CASE
+               WHEN remaining < maxAttempts OR suppressed > 0 OR EXISTS (SELECT 1 FROM delivery_breaker_sources) THEN ?
+               ELSE NULL
+             END
+         WHERE singleton = 1 AND windowSeconds IS NULL`,
+        this.config.windowSeconds,
+        now,
+      )
+    }
+    this.maybeResetWindow(now)
     // A delivery may have started before this middleware was mounted.
     const active = this.sql
       .exec<{ attempt: string; source: string }>(
@@ -84,27 +119,64 @@ export class CircuitBreaker {
     `,
       )
       .toArray()[0]
-    if (active) this.consume(active.source, active.attempt, Date.now())
+    if (active) this.consume(active.source, active.attempt, now)
     const reason = this.blocked()
     this.suppressQueued(reason ?? 'source_open')
   }
 
-  status(): BreakerStatus {
+  status(now = Date.now()): BreakerStatus {
     if (!this.config) return { state: 'invalid' }
+    this.maybeResetWindow(now)
     const budget = this.sql
       .exec<Budget>(
-        'SELECT generation, maxAttempts, maxAttemptsPerSource, remaining, openedAt, suppressed FROM delivery_breaker',
+        'SELECT generation, maxAttempts, maxAttemptsPerSource, remaining, openedAt, suppressed, windowSeconds, windowStartedAt FROM delivery_breaker',
       )
       .one()
     const usage = this.sql
       .exec<{ source: string; attempts: number }>('SELECT source, attempts FROM delivery_breaker_sources')
       .toArray()
+    const windowResetAt =
+      budget.windowSeconds !== null && budget.windowStartedAt !== null
+        ? budget.windowStartedAt + budget.windowSeconds * 1000
+        : null
     return {
       ...budget,
       sourceAttempts: Object.fromEntries(usage.map(({ source, attempts }) => [source, attempts])),
       state: budget.remaining > 0 ? 'closed' : 'open',
       suppressReturns: this.config.suppressReturns,
+      windowResetAt,
     }
+  }
+
+  private maybeResetWindow(now: number): boolean {
+    if (!this.config) return false
+    const reset =
+      this.sql
+        .exec(
+          `UPDATE delivery_breaker
+           SET generation = generation + 1,
+               remaining = ?,
+               maxAttempts = ?,
+               maxAttemptsPerSource = ?,
+               windowSeconds = ?,
+               windowStartedAt = NULL,
+               openedAt = NULL,
+               suppressed = 0
+           WHERE singleton = 1
+             AND windowSeconds IS NOT NULL
+             AND windowStartedAt IS NOT NULL
+             AND windowStartedAt + (windowSeconds * 1000) <= ?
+             AND NOT EXISTS (SELECT 1 FROM events WHERE state = 'sending')
+           RETURNING generation`,
+          this.config.maxAttempts,
+          this.config.maxAttempts,
+          sourceLimit(this.config),
+          this.config.windowSeconds ?? null,
+          now,
+        )
+        .toArray().length === 1
+    if (reset) this.sql.exec('DELETE FROM delivery_breaker_sources')
+    return reset
   }
 
   private blocked(source?: string): SuppressionReason | undefined {
@@ -119,8 +191,9 @@ export class CircuitBreaker {
     if (exhausted) return 'source_open'
   }
 
-  screenQueued(id: string, source: string, parentId?: string) {
+  screenQueued(id: string, source: string, parentId?: string, now = Date.now()) {
     if (!this.config) return
+    this.maybeResetWindow(now)
     let reason = this.blocked(source)
     if (!reason && this.config.suppressReturns && parentId) {
       const parent = this.sql
@@ -136,6 +209,7 @@ export class CircuitBreaker {
 
   authorize<T>(source: string, attempt: string, now: number, next: () => T): T | null {
     if (!this.config) return null
+    this.maybeResetWindow(now)
     const reason = this.blocked(source)
     if (reason) {
       this.suppressQueued(reason)
@@ -156,8 +230,10 @@ export class CircuitBreaker {
     )
     this.sql.exec(
       `UPDATE delivery_breaker SET remaining = remaining - 1, lastAttempt = ?,
+         windowStartedAt = CASE WHEN windowSeconds IS NOT NULL THEN COALESCE(windowStartedAt, ?) ELSE NULL END,
          openedAt = CASE WHEN remaining = 1 THEN ? ELSE NULL END`,
       attempt,
+      now,
       now,
     )
   }
@@ -172,17 +248,19 @@ export class CircuitBreaker {
     this.sql.exec('UPDATE delivery_breaker SET suppressed = suppressed + changes()')
   }
 
-  rearm(expectedGeneration: number): boolean {
+  rearm(expectedGeneration: number, now = Date.now()): boolean {
     if (!this.config) return false
+    this.maybeResetWindow(now)
     const reset = this.sql.exec(
       `UPDATE delivery_breaker SET generation = generation + 1, remaining = ?, maxAttempts = ?,
-         openedAt = NULL, suppressed = 0, maxAttemptsPerSource = ?
+         openedAt = NULL, suppressed = 0, maxAttemptsPerSource = ?, windowSeconds = ?, windowStartedAt = NULL
        WHERE generation = ? AND (remaining = 0 OR EXISTS (SELECT 1 FROM exhausted_breaker_sources))
          AND NOT EXISTS (SELECT 1 FROM events WHERE state = 'sending')
        RETURNING generation`,
       this.config.maxAttempts,
       this.config.maxAttempts,
       sourceLimit(this.config),
+      this.config.windowSeconds ?? null,
       expectedGeneration,
     ).toArray().length === 1
     if (reset) this.sql.exec('DELETE FROM delivery_breaker_sources')
